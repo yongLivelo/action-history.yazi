@@ -323,6 +323,15 @@ check(true, ok, "drive trash: undo of three files works")
 local stats = 0
 for _, c in ipairs(calls) do stats = stats + (c == "stat" and 1 or 0) end
 check(1, stats, "drive trash: one stat for three files in one folder")
+-- redo of an overwriting paste there: the original goes to the drive's trash, not left renamed beside it
+local odest, obak = drive .. "/ow.txt", drive .. "/ow.txt.yazi-overwrite-bak"
+writef(odest, "OLD") -- as undo left it: original in place, the pasted copy in the drive's trash
+writef(drive .. "/.Trash-" .. uidv .. "/files/ow.txt", "NEW")
+writef(drive .. "/.Trash-" .. uidv .. "/info/ow.txt.trashinfo", "[Trash Info]\nPath=" .. odest .. "\nDeletionDate=2026-01-01T00:00:00\n")
+ok = H.redo_entry({ kind = "paste", paths = { odest }, replaced = { { path = odest, backup = obak } } })
+check(true, ok, "drive trash: overwrite redo works where gio refuses")
+check("NEW", readf(odest), "drive trash: overwrite redo brings the copy back")
+check(nil, readf(obak), "drive trash: overwrite redo leaves no renamed original")
 fake.stat, gio_refuses = nil, false
 
 -- a short write (full disk) keeps the history file as it was

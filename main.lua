@@ -726,7 +726,7 @@ local function trash_replaced(replaced)
 			end
 		end
 		if path_exists(r.backup) then
-			local ok, err = run_cmd("gio", { "trash", "--", r.backup })
+			local ok, err = trash_paths({ r.backup })
 			if not ok then
 				return false, err
 			end
