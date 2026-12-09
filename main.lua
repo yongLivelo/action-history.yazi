@@ -552,12 +552,28 @@ end
 -- trashed earlier or later (a new file of that name, trashed by undoing its create) could come back.
 -- shortcut: second resolution, so a new copy trashed in the same second as the original may still win
 local function restore_paths_from_trash(paths, before)
-	local wanted = {}
+	-- wanted: trashed path -> the path to restore. The trash records the real path, so a file trashed
+	-- in a folder reached through a symlink is listed under the symlink's target.
+	local wanted, real_paths, real_dirs = {}, {}, {}
 	for _, p in ipairs(paths) do
-		wanted[p] = true
+		wanted[p] = p
+		local dir, base = p:match("^(.*)/([^/]*)$")
+		local real = p
+		if dir then
+			if real_dirs[dir] == nil then
+				-- -z: NUL-ended, so a folder name ending in whitespace survives run_cmd's trim
+				local ok, out = run_cmd("realpath", { "-mz", "--", dir ~= "" and dir or "/" })
+				real_dirs[dir] = ok and out:match("^(/.-)\0$") or false
+			end
+			if real_dirs[dir] then
+				real = (real_dirs[dir] == "/" and "" or real_dirs[dir]) .. "/" .. base
+			end
+		end
+		wanted[real] = wanted[real] or p
+		real_paths[#real_paths + 1] = real
 	end
 	local matches = {}
-	for _, dir in ipairs(trash_dirs(paths)) do
+	for _, dir in ipairs(trash_dirs(real_paths)) do
 		-- NUL-separated: a trashed name may hold a newline
 		local ok_ls, listing = run_cmd("find", { dir.info, "-mindepth", "1", "-maxdepth", "1", "-printf", "%f\\0" })
 		if ok_ls and listing then
@@ -571,7 +587,7 @@ local function restore_paths_from_trash(paths, before)
 					end
 					if info and wanted[info.path] then
 						matches[#matches + 1] = {
-							orig = info.path,
+							orig = wanted[info.path],
 							date = info.date,
 							info = info_path,
 							file = dir.files .. "/" .. name:gsub("%.trashinfo$", ""),

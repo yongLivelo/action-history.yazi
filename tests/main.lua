@@ -490,6 +490,14 @@ trashed("c.txt.2", work .. "/tr/c.txt", "2099-01-01T00:00:00", "ORIGINAL")
 H.redo_entry(centry)
 check("CREATED", readf(work .. "/tr/c.txt"), "create redo: the copy its undo trashed")
 
+-- 16b) a file trashed in a folder reached through a symlink: the trash records the real path
+os.execute("mkdir -p " .. work .. "/realdir && ln -s " .. work .. "/realdir " .. work .. "/linkdir")
+local realdir = io.popen("realpath " .. work .. "/realdir"):read("*l")
+trashed("viasym.txt", realdir .. "/viasym.txt", "2026-12-08T10:00:00", "SYM")
+ok = H.undo_entry({ kind = "trash", paths = { work .. "/linkdir/viasym.txt" } })
+check(true, ok, "symlinked folder: trash undo finds the real path")
+check("SYM", readf(realdir .. "/viasym.txt"), "symlinked folder: file back in place")
+
 -- 17) a second u while one still runs waits its turn: it must not take the next entry mid-undo
 fresh_state({}, {})
 local real_command, nested = _G.Command, false
