@@ -151,7 +151,6 @@ check("B", readf(work.."/chain/c"), "chain c has B")
 
 -- 3) idempotent retry after partial: destination already moved
 os.execute("rm -rf " .. work .. "/idem && mkdir -p " .. work .. "/idem")
-writef(work.."/chain2src", "X")
 -- simulate first item already moved, second pending
 writef(work.."/idem/dst1", "ONE")
 writef(work.."/idem/src2", "TWO")
@@ -173,19 +172,17 @@ check(false, ok, "duplicate destination fails")
 check("A", readf(work.."/dup/a"), "duplicate destination leaves a")
 check("B", readf(work.."/dup/b"), "duplicate destination leaves b")
 
--- 6) state persists across reload
-os.execute("rm -rf " .. work .. "/state && mkdir -p " .. work .. "/state")
-local state_home = work .. "/state"
-os.execute("mkdir -p " .. state_home .. "/yazi-action-history")
-local f = io.open(state_home .. "/yazi-action-history/history.json", "w")
-f:write([[{"undo":[{"kind":"create","paths":["/tmp/x"]}],"redo":[{"kind":"trash","paths":["/tmp/y"]}]}]])
-f:close()
-local old_state = os.getenv("XDG_STATE_HOME")
--- simulate load by reading file directly via lua
-local sf = io.open(state_home .. "/yazi-action-history/history.json", "r")
-local raw = sf:read("*a"); sf:close()
-check(true, raw:find('"undo"') ~= nil, "state file written")
-check(true, raw:find('"redo"') ~= nil, "state file has redo")
+-- 6) odd file names survive the history file: quotes, backslashes, control bytes, non-UTF-8 bytes
+-- (the reason it has its own JSON code instead of ya.json_encode)
+local odd = { 'a"b', 'c\\d', 'e\nf', 'g\\n', 'h\255\254i', 'tab\tx', 'ctl\1z', '\\"', 'é' }
+local odd_entries = {}
+for _, n in ipairs(odd) do table.insert(odd_entries, { kind = "create", paths = { "/x/" .. n } }) end
+H.save_state(odd_entries, { { kind = "rename", items = { { from = "/x/" .. odd[1], to = "/x/" .. odd[5] } } } })
+local odd_undo, odd_redo = H.load_state()
+for i, n in ipairs(odd) do
+  check("/x/" .. n, odd_undo[i] and odd_undo[i].paths[1], "odd name round-trips: " .. ("%q"):format(n))
+end
+check("/x/" .. odd[5], odd_redo[1] and odd_redo[1].items[1].to, "odd name round-trips in redo")
 
 -- 7) an undo or redo that can't restore its own paths fails; it must not restore the newest,
 -- unrelated trash batch instead

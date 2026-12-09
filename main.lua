@@ -365,9 +365,6 @@ local function plan_moves(items, from_key, to_key)
 				end
 			elseif tmp_exists then
 				-- phase 1 done, phase 2 pending
-				if to_exists then
-					return nil, "Target already exists: " .. to
-				end
 				pending[#pending + 1] = { from = from, to = to, tmp = tmp, phase1_done = true }
 			else
 				return nil, "Source missing: " .. from
@@ -407,9 +404,6 @@ local function plan_moves(items, from_key, to_key)
 	if has_collision then
 		for _, it in ipairs(pending) do
 			if not it.phase1_done and it.from ~= it.to then
-				if path_exists(it.tmp) and it.tmp ~= it.from then
-					return nil, "Target already exists: " .. it.tmp
-				end
 				plan[#plan + 1] = { from = it.from, to = it.tmp }
 			end
 		end
@@ -422,9 +416,6 @@ local function plan_moves(items, from_key, to_key)
 				src = it.tmp
 			end
 			if src ~= it.to then
-				if path_exists(it.to) and not source_set[it.to] and it.to ~= src then
-					return nil, "Target already exists: " .. it.to
-				end
 				plan[#plan + 1] = { from = src, to = it.to }
 			end
 		end
@@ -529,14 +520,6 @@ local function trash_dirs(paths)
 	return dirs
 end
 
-local function normalize_path(path)
-	if type(path) ~= "string" then
-		path = tostring(path)
-	end
-	path = path:gsub("^file://", "")
-	return path
-end
-
 local function read_trash_info(path)
 	local f = io.open(path, "r")
 	if not f then
@@ -555,7 +538,7 @@ local function read_trash_info(path)
 	end
 	f:close()
 	if orig and date then
-		return { path = normalize_path(orig), date = date }
+		return { path = orig, date = date }
 	end
 	return nil
 end
@@ -570,14 +553,11 @@ end
 -- shortcut: second resolution, so a new copy trashed in the same second as the original may still win
 local function restore_paths_from_trash(paths, before)
 	local wanted = {}
-	local norm_paths = {}
 	for _, p in ipairs(paths) do
-		local np = normalize_path(p)
-		wanted[np] = true
-		norm_paths[#norm_paths + 1] = np
+		wanted[p] = true
 	end
 	local matches = {}
-	for _, dir in ipairs(trash_dirs(norm_paths)) do
+	for _, dir in ipairs(trash_dirs(paths)) do
 		local ok_ls, listing = run_cmd("ls", { "-1", dir.info })
 		if ok_ls and listing then
 			for name in tostring(listing):gmatch("[^\n]+") do
@@ -654,7 +634,7 @@ local function restore_paths_from_trash(paths, before)
 	end
 
 	-- idempotent: path already present means this restore already happened
-	for _, p in ipairs(norm_paths) do
+	for _, p in ipairs(paths) do
 		if not path_exists(p) then
 			return false, "No matching trashed item found for: " .. p
 		end
@@ -1060,7 +1040,6 @@ M._test = {
 	plan_moves = plan_moves,
 	undo_entry = undo_entry,
 	redo_entry = redo_entry,
-	read_trash_info = read_trash_info,
 	load_state = load_state,
 	save_state = save_state,
 	state_file = state_file,
