@@ -558,9 +558,10 @@ local function restore_paths_from_trash(paths, before)
 	end
 	local matches = {}
 	for _, dir in ipairs(trash_dirs(paths)) do
-		local ok_ls, listing = run_cmd("ls", { "-1", dir.info })
+		-- NUL-separated: a trashed name may hold a newline
+		local ok_ls, listing = run_cmd("find", { dir.info, "-mindepth", "1", "-maxdepth", "1", "-printf", "%f\\0" })
 		if ok_ls and listing then
-			for name in tostring(listing):gmatch("[^\n]+") do
+			for name in tostring(listing):gmatch("[^\0]+") do
 				if name:match("%.trashinfo$") then
 					local info_path = dir.info .. "/" .. name
 					local info = read_trash_info(info_path)

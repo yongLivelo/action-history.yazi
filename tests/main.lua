@@ -465,6 +465,12 @@ subs.trash({ urls = { work .. "/tr/x" } })
 local recorded = H.load_state()[1]
 check(true, recorded ~= nil and recorded.at == os.date("%Y-%m-%dT%H:%M:%S"), "a recorded trash keeps its time")
 
+-- a name with a newline is found in the trash too (a line-based listing would split it and drop the entry)
+trashed("two\nlines", work .. "/tr/two%0Alines", "2026-12-08T10:00:00", "NL") -- Path= is %-encoded
+ok = H.undo_entry({ kind = "trash", paths = { work .. "/tr/two\nlines" }, at = "2026-12-08T10:00:00" })
+check(true, ok, "trash undo: a name with a newline is restored")
+check("NL", readf(work .. "/tr/two\nlines"), "trash undo: a name with a newline comes back")
+
 -- 16b) the path came back as another file meanwhile: undo fails and keeps it, redo doesn't trash it
 os.execute("rm -rf " .. work .. "/tr " .. tinfo .. " " .. tfiles .. " && mkdir -p " .. work .. "/tr " .. tinfo .. " " .. tfiles)
 trashed("same.txt", work .. "/tr/same.txt", "2026-12-08T10:00:00", "ORIGINAL")
