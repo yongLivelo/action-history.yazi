@@ -53,3 +53,7 @@ lua tests/main.lua
 ```
 
 Plain Lua with Yazi's APIs stubbed. State and trash live in a temp folder and the trash commands are fakes, so it never touches your real history or trash. Prints `ok: yazi action-history`, or a `FAIL:` line per broken check and exits non-zero.
+
+## License
+
+MIT (`LICENSE`).
