@@ -271,6 +271,20 @@ local push_redo_sync = ya.sync(function(state, entry)
 	push(state, "_redo_stack", entry)
 end)
 
+-- each key press runs in its own task: a second u/U while one still runs would take the next entry
+-- and see files half-moved, so it waits its turn instead (per window; windows rarely undo at once)
+local claim = ya.sync(function(state)
+	if state._busy then
+		return false
+	end
+	state._busy = true
+	return true
+end)
+
+local release = ya.sync(function(state)
+	state._busy = nil
+end)
+
 local get_cwd = ya.sync(function()
 	return tostring(cx.active.current.cwd)
 end)
@@ -997,10 +1011,16 @@ end
 
 function M:entry(job)
 	local action = job.args and job.args.action
-	if action == "undo" then
-		return self:undo()
-	elseif action == "redo" then
-		return self:redo()
+	if action == "undo" or action == "redo" then
+		if not claim() then
+			return notify("warn", "Still busy with the last " .. action)
+		end
+		local ok, err = pcall(self[action], self)
+		release()
+		if not ok then
+			error(err)
+		end
+		return
 	elseif action == "create" then
 		return self:create()
 	elseif action == "record" then

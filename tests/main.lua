@@ -453,5 +453,24 @@ subs.trash({ urls = { work .. "/tr/x" } })
 local recorded = H.load_state()[1]
 check(true, recorded ~= nil and recorded.at == os.date("%Y-%m-%dT%H:%M:%S"), "a recorded trash keeps its time")
 
+-- 17) a second u while one still runs waits its turn: it must not take the next entry mid-undo
+fresh_state({}, {})
+local real_command, nested = _G.Command, false
+_G.Command = function(prog)
+  local c = real_command(prog)
+  if prog == "trash-undo" and not nested then -- the first undo is mid-way: press u again
+    nested = true
+    M:entry({ args = { action = "undo" } })
+  end
+  return c
+end
+M:entry({ args = { action = "undo" } })
+_G.Command = real_command
+check("trash-undo", table.concat(calls, " "), "busy: the second u runs nothing")
+check("Still busy with the last undo", notes[1], "busy: the second u says so")
+calls = {}
+M:entry({ args = { action = "undo" } })
+check("trash-undo", table.concat(calls, " "), "busy: freed once the first undo ends")
+
 os.execute("rm -rf " .. work)
 if fails == 0 then print("ok: yazi action-history") else os.exit(1) end
