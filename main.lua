@@ -567,18 +567,6 @@ local function restore_paths_from_trash(paths, before)
 		wanted[np] = true
 		norm_paths[#norm_paths + 1] = np
 	end
-	-- idempotent: if everything is already there, nothing to restore
-	local missing = false
-	for _, p in ipairs(norm_paths) do
-		if not path_exists(p) then
-			missing = true
-			break
-		end
-	end
-	if not missing and #norm_paths > 0 then
-		return true, 0
-	end
-
 	local matches = {}
 	for _, dir in ipairs(trash_dirs(norm_paths)) do
 		local ok_ls, listing = run_cmd("ls", { "-1", dir.info })

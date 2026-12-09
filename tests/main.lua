@@ -459,6 +459,16 @@ subs.trash({ urls = { work .. "/tr/x" } })
 local recorded = H.load_state()[1]
 check(true, recorded ~= nil and recorded.at == os.date("%Y-%m-%dT%H:%M:%S"), "a recorded trash keeps its time")
 
+-- 16b) the path came back as another file meanwhile: undo fails and keeps it, redo doesn't trash it
+os.execute("rm -rf " .. work .. "/tr " .. tinfo .. " " .. tfiles .. " && mkdir -p " .. work .. "/tr " .. tinfo .. " " .. tfiles)
+trashed("same.txt", work .. "/tr/same.txt", "2026-12-08T10:00:00", "ORIGINAL")
+writef(work .. "/tr/same.txt", "OTHER")
+ok = H.undo_entry({ kind = "trash", paths = { work .. "/tr/same.txt" }, at = "2026-12-08T10:00:00" })
+check(false, ok, "trash undo over a new file of that name: fails")
+check("OTHER", readf(work .. "/tr/same.txt"), "trash undo over a new file of that name: keeps it")
+ok = H.redo_entry({ kind = "create", paths = { work .. "/tr/same.txt" } })
+check(false, ok, "create redo over a new file of that name: fails")
+
 -- 17) a second u while one still runs waits its turn: it must not take the next entry mid-undo
 fresh_state({}, {})
 local real_command, nested = _G.Command, false
