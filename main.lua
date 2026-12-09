@@ -327,7 +327,8 @@ local function move_path(from, to)
 	if parent and parent ~= "" then
 		fs.create("dir_all", Url(parent))
 	end
-	return run_cmd("mv", { "--", from, to })
+	-- -T: never into a folder that appeared at `to`; none-fail: never over a file that did
+	return run_cmd("mv", { "-T", "--update=none-fail", "--", from, to })
 end
 
 local function tmp_name(path)
@@ -641,7 +642,7 @@ local function restore_paths_from_trash(paths, before)
 		if parent and parent ~= "" then
 			fs.create("dir_all", Url(parent))
 		end
-		local ok_mv, move_err = run_cmd("mv", { "--", m.file, m.orig })
+		local ok_mv, move_err = run_cmd("mv", { "-T", "--update=none-fail", "--", m.file, m.orig })
 		if not ok_mv then
 			return false, move_err
 		end
@@ -697,7 +698,7 @@ until { printf '[Trash Info]\nPath=%s\nDeletionDate=%s\n' "$3" "$(date +%Y-%m-%d
 	n=$((n + 1)); name=$base.$n
 	[ "$n" -lt 1000 ] || exit 1
 done
-[ ! -e "$1/files/$name" ] && mv -- "$2" "$1/files/$name" || { rm -f -- "$1/info/$name.trashinfo"; exit 1; }]],
+[ ! -e "$1/files/$name" ] && mv -T --update=none-fail -- "$2" "$1/files/$name" || { rm -f -- "$1/info/$name.trashinfo"; exit 1; }]],
 				"sh",
 				dir,
 				p,
