@@ -743,10 +743,15 @@ local function undo_entry(entry)
 		end
 		return true, string.format("Undid %s (%d item%s)", entry.kind, moved, moved == 1 and "" or "s")
 	elseif entry.kind == "create" or entry.kind == "paste" then
+		local at = now_stamp()
 		local ok, err = trash_paths(entry.paths)
 		-- a retry after an original failed to come back: the copies are in the trash already
 		if not ok and not (entry.replaced and err == GONE) then
 			return false, err
+		end
+		-- as a trash entry's time: redo picks these copies, not a later trash of the same path
+		if ok then
+			entry.at = at
 		end
 		ok, err = put_back_replaced(entry.replaced)
 		if not ok then
@@ -782,7 +787,7 @@ local function redo_entry(entry)
 	elseif entry.kind == "create" or entry.kind == "paste" then
 		local ok, restored = trash_replaced(entry.replaced)
 		if ok then
-			ok, restored = restore_paths_from_trash(entry.paths)
+			ok, restored = restore_paths_from_trash(entry.paths, entry.at)
 		end
 		if ok then
 			return true, string.format("Redid %s (%d item%s)", entry.kind, restored, restored == 1 and "" or "s")

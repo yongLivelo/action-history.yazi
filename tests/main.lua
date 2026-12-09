@@ -474,6 +474,15 @@ check(false, ok, "trash undo over a new file of that name: fails")
 check("OTHER", readf(work .. "/tr/same.txt"), "trash undo over a new file of that name: keeps it")
 ok = H.redo_entry({ kind = "create", paths = { work .. "/tr/same.txt" } })
 check(false, ok, "create redo over a new file of that name: fails")
+-- 16c) redo of a create takes the copy its undo trashed, not a later trash of that path (an older
+-- trash entry undone and redone meanwhile: d a, create a, u, u, U, U)
+os.execute("rm -rf " .. work .. "/tr " .. tinfo .. " " .. tfiles .. " && mkdir -p " .. work .. "/tr " .. tinfo .. " " .. tfiles)
+writef(work .. "/tr/c.txt", "CREATED")
+local centry = { kind = "create", paths = { work .. "/tr/c.txt" } }
+H.undo_entry(centry)
+trashed("c.txt.2", work .. "/tr/c.txt", "2099-01-01T00:00:00", "ORIGINAL")
+H.redo_entry(centry)
+check("CREATED", readf(work .. "/tr/c.txt"), "create redo: the copy its undo trashed")
 
 -- 17) a second u while one still runs waits its turn: it must not take the next entry mid-undo
 fresh_state({}, {})
