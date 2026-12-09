@@ -443,6 +443,12 @@ trashed("late.txt", work .. "/tr/late.txt", "2026-12-08T10:00:02", "LATE")
 fresh_state({ { kind = "trash", paths = { work .. "/tr/late.txt" }, at = "2026-12-08T10:00:01" } })
 M:undo()
 check("LATE", readf(work .. "/tr/late.txt"), "trash undo: a copy written just after the event")
+-- ...even when an older copy of the same path is in the trash too
+trashed("r.txt", work .. "/tr/r.txt", "2026-12-07T10:00:00", "OLD")
+trashed("r.txt.2", work .. "/tr/r.txt", "2026-12-08T11:00:01", "NEW")
+fresh_state({ { kind = "trash", paths = { work .. "/tr/r.txt" }, at = "2026-12-08T11:00:00" } })
+M:undo()
+check("NEW", readf(work .. "/tr/r.txt"), "trash undo: a copy written after the event beats an older one")
 -- redo trashes again now, so the next undo takes that copy, not the older one
 os.execute("rm -f " .. work .. "/tr/n.txt.*")
 local entry = { kind = "trash", paths = { work .. "/tr/n.txt" }, at = "2026-12-08T10:00:00" }

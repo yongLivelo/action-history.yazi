@@ -556,9 +556,9 @@ local function now_stamp()
 	return os.date("%Y-%m-%dT%H:%M:%S")
 end
 
--- before: prefer copies trashed at or before it (a trash entry's time). Without it, a copy of the same
--- path trashed later (a new file of that name, trashed by undoing its create) would come back instead.
--- shortcut: second resolution, so a new copy trashed in the same second as the original still wins
+-- before: a trash entry's time, picks the copy from that trash. Without it, a copy of the same path
+-- trashed earlier or later (a new file of that name, trashed by undoing its create) could come back.
+-- shortcut: second resolution, so a new copy trashed in the same second as the original may still win
 local function restore_paths_from_trash(paths, before)
 	local wanted = {}
 	local norm_paths = {}
@@ -603,13 +603,18 @@ local function restore_paths_from_trash(paths, before)
 			end
 		end
 	end
-	-- newest first, but copies trashed after `before` last (still taken when nothing older is there)
-	local function late(m)
-		return before ~= nil and m.date > before
+	-- `before` is taken just before the trash is written (yazi sends the event first), so that trash's
+	-- copy is the oldest one at or after it; copies trashed later come after it. Without a match
+	-- there (or without `before`), the newest copy.
+	local function after(m)
+		return before ~= nil and m.date >= before
 	end
 	table.sort(matches, function(a, b)
-		if late(a) ~= late(b) then
-			return late(b)
+		if after(a) ~= after(b) then
+			return after(a)
+		end
+		if after(a) then
+			return a.date < b.date
 		end
 		return a.date > b.date
 	end)
@@ -815,9 +820,11 @@ local function redo_entry(entry)
 			return true, "Re-trashed restored batch"
 		end
 		-- no fallback to trash-redo here: it re-trashes the newest trash-undo batch, which may be unrelated files
+		-- taken before the trash, like a recorded trash: the next undo restores these copies
+		local at = now_stamp()
 		local ok, err = trash_paths(entry.paths)
 		if ok then
-			entry.at = now_stamp() -- the next undo restores these copies, trashed just now
+			entry.at = at
 			return true, "Re-trashed selected paths"
 		end
 		return false, err
