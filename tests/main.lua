@@ -1,0 +1,448 @@
+-- Self-check for action-history.yazi (runs with plain lua, stubs yazi APIs).
+-- usage: lua tests/main.lua
+
+local fails = 0
+local function check(expect, got, name)
+  if expect == got then return end
+  io.stderr:write("FAIL: " .. name .. "\n  expect: " .. tostring(expect) .. "\n  got:    " .. tostring(got) .. "\n")
+  fails = fails + 1
+end
+
+-- stubs
+local root = os.getenv("TMPDIR") or "/tmp"
+local work = root .. "/yazi-ah-test." .. tostring(math.random(100000,999999))
+os.execute("rm -rf " .. work .. " && mkdir -p " .. work)
+
+-- never touch the real trash or history: state and trash live under work, and the trash commands
+-- are fakes that only record that they ran
+local real_getenv = os.getenv
+os.getenv = function(k)
+  if k == "XDG_STATE_HOME" then return work .. "/xdg-state" end
+  if k == "XDG_DATA_HOME" then return work .. "/xdg-data" end
+  return real_getenv(k)
+end
+local calls, notes = {}, {}
+local gio_refuses = false
+local fake = { ["trash-undo"] = "restored: some other file", ["trash-redo"] = "trashed: some other file" }
+
+local subs = {}
+_G.ps = { sub = function(kind, fn) subs[kind] = fn end }
+_G.cx = { active = { current = { cwd = work } } }
+_G.Url = function(p) return { path = p, spec = { is_regular = true, is_search = false } } end
+_G.ya = {
+  -- one plugin state shared by every synced function, as in yazi
+  sync = function(fn) return function(...) return fn(_G.plugin_state, ...) end end,
+  notify = function(n) table.insert(notes, n.content) end,
+  input = function() return nil, 0 end,
+  emit = function() end,
+  dbg = function() end,
+  err = function() end,
+}
+local function exists(p)
+  local f = io.open(p, "r")
+  if f then f:close() return true end
+  local ok = os.execute("test -e " .. string.format('%q', p))
+  return ok == true or ok == 0
+end
+_G.fs = {
+  cha = function(url)
+    local p = tostring(url.path or url)
+    if exists(p) then
+      local is_dir = os.execute("test -d " .. string.format('%q', p)) == true or os.execute("test -d " .. string.format('%q', p)) == 0
+      return { is_dir = is_dir }
+    end
+    return nil
+  end,
+  create = function(_, url)
+    local p = tostring(url.path or url)
+    os.execute("mkdir -p " .. string.format('%q', p))
+    return true
+  end,
+  write = function(url, data)
+    local p = tostring(url.path or url)
+    local f = io.open(p, "w")
+    if not f then return false, "open failed" end
+    f:write(data or "")
+    f:close()
+    return true
+  end,
+  remove = function(kind, url)
+    local p = tostring(url.path or url)
+    local flag = (kind == "dir_all") and "-rf" or "-f"
+    local ok = os.execute("rm " .. flag .. " " .. string.format('%q', p))
+    return ok == true or ok == 0
+  end,
+}
+_G.Command = function(prog)
+  local t = { _prog = prog, _args = {} }
+  function t:arg(a)
+    if type(a) == "table" then for _,v in ipairs(a) do table.insert(self._args, v) end
+    else table.insert(self._args, a) end
+    return self
+  end
+  function t:output()
+    if self._prog == "gio" and self._args[1] == "trash" then -- a real move into the sandbox trash
+      table.insert(calls, "gio")
+      if gio_refuses then -- as gio does on /tmp: "Trashing on system internal mounts is not supported"
+        return { status = { success = false, code = 1 }, stdout = "", stderr = "not supported" }
+      end
+      local data = work .. "/xdg-data/Trash"
+      os.execute("mkdir -p " .. data .. "/info " .. data .. "/files")
+      for i = 3, #self._args do
+        local p = self._args[i]
+        local name = p:match("[^/]+$") .. "." .. tostring(math.random(1e9))
+        os.execute("mv " .. string.format("%q", p) .. " " .. string.format("%q", data .. "/files/" .. name))
+        local f = io.open(data .. "/info/" .. name .. ".trashinfo", "w")
+        f:write("[Trash Info]\nPath=" .. p .. "\nDeletionDate=" .. os.date("%Y-%m-%dT%H:%M:%S") .. "\n")
+        f:close()
+      end
+      return { status = { success = true, code = 0 }, stdout = "", stderr = "" }
+    end
+    if fake[self._prog] then
+      table.insert(calls, self._prog)
+      -- a string is a successful run's stdout; a table gives { stdout, stderr, code }
+      local r = type(fake[self._prog]) == "table" and fake[self._prog] or { stdout = fake[self._prog], code = 0 }
+      return { status = { success = r.code == 0, code = r.code }, stdout = r.stdout or "", stderr = r.stderr or "" }
+    end
+    -- real shell quoting: %q would let the shell expand $ and ` in arguments (like a script for sh -c)
+    local function sq(v) return "'" .. tostring(v):gsub("'", "'\\''") .. "'" end
+    local cmd = sq(self._prog)
+    for _,a in ipairs(self._args) do cmd = cmd .. ' ' .. sq(a) end
+    local f = io.popen(cmd .. ' 2>&1; echo "::__EXIT::$?::"', 'r')
+    local out = f:read('*a') or ''
+    f:close()
+    local body, code = out:match('^(.*)::__EXIT::(%d+)::')
+    body = body or out
+    code = tonumber(code) or 1
+    return { status = { success = code == 0, code = code }, stdout = body, stderr = '' }
+  end
+  return t
+end
+
+local M = dofile((arg[0]:match('^(.*)/tests/[^/]+$') or '.') .. '/main.lua')
+local H = M._test
+assert(H, "missing _test exports")
+
+local function writef(p, s)
+  local f = assert(io.open(p, 'w')); f:write(s or p); f:close()
+end
+local function readf(p)
+  local f = io.open(p, 'r'); if not f then return nil end local s=f:read('*a'); f:close(); return s
+end
+
+-- 1) swap
+os.execute("rm -rf " .. work .. "/swap && mkdir -p " .. work .. "/swap")
+writef(work.."/swap/a.txt", "A")
+writef(work.."/swap/b.txt", "B")
+local ok, moved = H.apply_moves({{from=work.."/swap/a.txt", to=work.."/swap/b.txt"}, {from=work.."/swap/b.txt", to=work.."/swap/a.txt"}}, "from", "to")
+check(true, ok, "swap ok")
+check("B", readf(work.."/swap/a.txt"), "swap a has B")
+check("A", readf(work.."/swap/b.txt"), "swap b has A")
+
+-- 2) chain a->b->c
+os.execute("rm -rf " .. work .. "/chain && mkdir -p " .. work .. "/chain")
+writef(work.."/chain/a", "A")
+writef(work.."/chain/b", "B")
+ok, moved = H.apply_moves({{from=work.."/chain/a", to=work.."/chain/b"}, {from=work.."/chain/b", to=work.."/chain/c"}}, "from", "to")
+check(true, ok, "chain ok")
+check(nil, readf(work.."/chain/a"), "chain a gone")
+check("A", readf(work.."/chain/b"), "chain b has A")
+check("B", readf(work.."/chain/c"), "chain c has B")
+
+-- 3) idempotent retry after partial: destination already moved
+os.execute("rm -rf " .. work .. "/idem && mkdir -p " .. work .. "/idem")
+writef(work.."/chain2src", "X")
+-- simulate first item already moved, second pending
+writef(work.."/idem/dst1", "ONE")
+writef(work.."/idem/src2", "TWO")
+ok, moved = H.apply_moves({{from=work.."/idem/src1", to=work.."/idem/dst1"}, {from=work.."/idem/src2", to=work.."/idem/dst2"}}, "from", "to")
+check(true, ok, "idempotent ok")
+check("ONE", readf(work.."/idem/dst1"), "idempotent dst1 kept")
+check("TWO", readf(work.."/idem/dst2"), "idempotent dst2 moved")
+
+-- 4) missing source errors
+ok, moved = H.apply_moves({{from=work.."/idem/nope", to=work.."/idem/nope2"}}, "from", "to")
+check(false, ok, "missing source fails")
+
+-- 5) duplicate destination in batch is blocked
+os.execute("rm -rf " .. work .. "/dup && mkdir -p " .. work .. "/dup")
+writef(work.."/dup/a", "A")
+writef(work.."/dup/b", "B")
+ok, moved = H.apply_moves({{from=work.."/dup/a", to=work.."/dup/c"}, {from=work.."/dup/b", to=work.."/dup/c"}}, "from", "to")
+check(false, ok, "duplicate destination fails")
+check("A", readf(work.."/dup/a"), "duplicate destination leaves a")
+check("B", readf(work.."/dup/b"), "duplicate destination leaves b")
+
+-- 6) state persists across reload
+os.execute("rm -rf " .. work .. "/state && mkdir -p " .. work .. "/state")
+local state_home = work .. "/state"
+os.execute("mkdir -p " .. state_home .. "/yazi-action-history")
+local f = io.open(state_home .. "/yazi-action-history/history.json", "w")
+f:write([[{"undo":[{"kind":"create","paths":["/tmp/x"]}],"redo":[{"kind":"trash","paths":["/tmp/y"]}]}]])
+f:close()
+local old_state = os.getenv("XDG_STATE_HOME")
+-- simulate load by reading file directly via lua
+local sf = io.open(state_home .. "/yazi-action-history/history.json", "r")
+local raw = sf:read("*a"); sf:close()
+check(true, raw:find('"undo"') ~= nil, "state file written")
+check(true, raw:find('"redo"') ~= nil, "state file has redo")
+
+-- 7) an undo or redo that can't restore its own paths fails; it must not restore the newest,
+-- unrelated trash batch instead
+os.execute("mkdir -p " .. work .. "/xdg-data/Trash/info " .. work .. "/xdg-data/Trash/files")
+calls = {}
+ok = H.undo_entry({ kind = "trash", paths = { work .. "/gone.txt" } })
+check(false, ok, "undo trash: missing item fails")
+ok = H.redo_entry({ kind = "paste", paths = { work .. "/gone2.txt" } })
+check(false, ok, "redo paste: missing item fails")
+check("", table.concat(calls, " "), "no fallback to trash-undo for a specific entry")
+-- redo of a trash whose files are gone (moved, deleted) fails; trash-redo would re-trash old files
+ok = H.redo_entry({ kind = "trash", paths = { work .. "/gone3.txt" } })
+check(false, ok, "redo trash: missing item fails")
+check("", table.concat(calls, " "), "no fallback to trash-redo for a specific entry")
+
+-- 8) a permanent delete can't be undone, but must not block the entries below it
+-- the history lives in the file (every yazi window reads it before each change)
+local function fresh_state(undo, redo)
+  H.save_state(undo, redo or {})
+  _G.plugin_state = {}
+  calls, notes = {}, {}
+end
+os.execute("rm -rf " .. work .. "/del && mkdir -p " .. work .. "/del")
+writef(work .. "/del/new", "R")
+fresh_state({
+  { kind = "rename", items = { { from = work .. "/del/old", to = work .. "/del/new" } } },
+  { kind = "delete", paths = { work .. "/del/gone" } },
+})
+M:undo()
+check(true, (notes[1] or ""):find("cannot be undone", 1, true) ~= nil, "delete: told it can't be undone")
+M:undo()
+check("R", readf(work .. "/del/old"), "delete: the rename below it is undone next")
+
+-- 9) U with nothing to redo does nothing; it must not re-trash an old trash-undo batch
+fresh_state({}, {})
+M:redo()
+check("", table.concat(calls, " "), "empty redo: trash-redo not run")
+check("Nothing to redo", notes[1], "empty redo: says so")
+-- but an undo that fell back to trash-undo can still be redone in the same session
+fresh_state({}, {})
+M:undo()
+M:redo()
+check("trash-undo trash-redo", table.concat(calls, " "), "fallback undo is redone with trash-redo")
+-- a partial trash-undo (some restored, one failed) exits 1, but what came back can still be redone
+fake["trash-undo"] = { stdout = "restored: a\n", stderr = "failed: b", code = 1 }
+fresh_state({}, {})
+M:undo()
+check("restored: a\nfailed: b", notes[1], "partial fallback undo: shows both outputs")
+M:redo()
+check("trash-undo trash-redo", table.concat(calls, " "), "partial fallback undo is redone with trash-redo")
+-- nothing restored (all in the way): no redo, so U never re-trashes an older batch
+fake["trash-undo"] = { stdout = "exists, skipped: a", code = 1 }
+fresh_state({}, {})
+M:undo()
+M:redo()
+check("trash-undo", table.concat(calls, " "), "blocked fallback undo: nothing to redo")
+fake["trash-undo"] = "restored: some other file"
+-- trash-redo dropped a batch whose files are gone: U again must not run it (it would reach an older batch)
+fake["trash-redo"] = { stdout = "nothing to redo: the restored files are gone (batch dropped)", code = 1 }
+fresh_state({}, {})
+M:undo()
+M:redo()
+M:redo()
+check("trash-undo trash-redo", table.concat(calls, " "), "gone fallback batch: U again does not run trash-redo")
+fake["trash-redo"] = "trashed: some other file"
+
+-- 10) two yazi windows share one history: a change in one never drops the other's entries
+fresh_state({}, {})
+local window_a, window_b = {}, {}
+local function record(window, name)
+  _G.plugin_state = window
+  M:entry({ args = { action = "record", kind = "create", paths = work .. "/" .. name } })
+end
+record(window_a, "one")
+record(window_b, "two")
+record(window_a, "three")
+local undo = H.load_state()
+local recorded = {}
+for _, entry in ipairs(undo) do
+  table.insert(recorded, (entry.paths[1]:match("[^/]+$")))
+end
+check("one two three", table.concat(recorded, " "), "two windows: every entry kept, in order")
+-- a window remembers the text it wrote, so its next change parses nothing (the slow part)
+check(readf(H.state_file()), window_a._raw, "a window's own save needs no re-parse")
+
+-- 11) a paste that overwrote a file: undo trashes the copy and puts the original back, redo swaps
+-- them again (the record comes as sys-clipboard sends it)
+os.execute("rm -rf " .. work .. "/ow && mkdir -p " .. work .. "/ow")
+local dest, bak = work .. "/ow/x.txt", work .. "/ow/x.txt.yazi-overwrite-bak"
+writef(bak, "OLD")
+Command("gio"):arg({ "trash", "--", bak }):output() -- as sys-clipboard leaves it
+writef(dest, "NEW")
+fresh_state({}, {})
+M:entry({ args = { action = "record", kind = "paste", paths = dest, replaced = dest .. "\t" .. bak } })
+M:undo()
+check("OLD", readf(dest), "overwrite undo: original back in place")
+check(nil, readf(bak), "overwrite undo: no backup left")
+M:redo()
+check("NEW", readf(dest), "overwrite redo: copy back")
+check(nil, readf(bak), "overwrite redo: original in the trash again, not beside it")
+M:undo()
+check("OLD", readf(dest), "overwrite undo again: original back")
+
+-- 12) a drive gio won't trash on (/tmp): undo trashes into the drive's own .Trash-<uid>, as yazi's `d`
+-- does there, and restores from it; a failure there must not block the older entries
+local drive = work .. "/drive"
+os.execute("mkdir -p " .. drive)
+fake.stat = drive -- stands in for the drive's top, so the real /tmp trash is never touched
+gio_refuses = true
+local uidv = io.popen("id -u"):read("*l")
+writef(drive .. "/made.txt", "M")
+ok = H.undo_entry({ kind = "create", paths = { drive .. "/made.txt" } })
+check(true, ok, "drive trash: undo of a create works where gio refuses")
+check(nil, readf(drive .. "/made.txt"), "drive trash: file moved out")
+check("M", readf(drive .. "/.Trash-" .. uidv .. "/files/made.txt"), "drive trash: file in the drive's trash")
+ok = H.redo_entry({ kind = "create", paths = { drive .. "/made.txt" } })
+check("M", readf(drive .. "/made.txt"), "drive trash: redo restores it from there")
+-- a file yazi's own `d` trashed on that drive (absolute Path, as yazi writes it)
+os.execute("mkdir -p " .. drive .. "/.Trash-" .. uidv .. "/files " .. drive .. "/.Trash-" .. uidv .. "/info")
+writef(drive .. "/.Trash-" .. uidv .. "/files/del.txt", "D")
+writef(drive .. "/.Trash-" .. uidv .. "/info/del.txt.trashinfo", "[Trash Info]\nPath=" .. drive .. "/del.txt\nDeletionDate=2026-01-01T00:00:00\n")
+ok = H.undo_entry({ kind = "trash", paths = { drive .. "/del.txt" } })
+check("D", readf(drive .. "/del.txt"), "drive trash: undo of yazi's trash restores from the drive's trash")
+-- many files from one folder: the drive is looked up once, not once per file
+local many = {}
+for i = 1, 3 do
+  local name = "m" .. i .. ".txt"
+  writef(drive .. "/.Trash-" .. uidv .. "/files/" .. name, "M")
+  writef(drive .. "/.Trash-" .. uidv .. "/info/" .. name .. ".trashinfo", "[Trash Info]\nPath=" .. drive .. "/" .. name .. "\nDeletionDate=2026-01-01T00:00:00\n")
+  table.insert(many, drive .. "/" .. name)
+end
+calls = {}
+ok = H.undo_entry({ kind = "trash", paths = many })
+check(true, ok, "drive trash: undo of three files works")
+local stats = 0
+for _, c in ipairs(calls) do stats = stats + (c == "stat" and 1 or 0) end
+check(1, stats, "drive trash: one stat for three files in one folder")
+fake.stat, gio_refuses = nil, false
+
+-- a short write (full disk) keeps the history file as it was
+local hist = work .. "/xdg-state/yazi-action-history/history.json"
+H.save_state({ { kind = "create", paths = { "/tmp/keep" } } }, {})
+local before = readf(hist)
+local real_open = io.open
+io.open = function(p, m)
+  if m == "w" then
+    local fh = real_open(p, m)
+    return setmetatable({ write = function() return nil, "No space left on device" end }, {
+      __index = function(_, k) return function(_, ...) return fh[k](fh, ...) end end,
+    })
+  end
+  return real_open(p, m)
+end
+check(nil, H.save_state({}, {}), "short write: save reports failure")
+io.open = real_open
+check(before, readf(hist), "short write: history file untouched")
+
+-- 13) `a` with "new/sub/f.txt" makes the folders too: undo trashes them all, redo brings them back
+os.execute("rm -rf " .. work .. "/nest && mkdir -p " .. work .. "/nest")
+local real_url, real_input, real_cwd = _G.Url, ya.input, cx.active.current.cwd
+_G.Url = function(p)
+  local u = real_url(p)
+  u.join = function(_, child) return _G.Url(p .. "/" .. child) end
+  return setmetatable(u, { __tostring = function() return p end })
+end
+ya.input = function() return "new/sub/f.txt", 1 end
+cx.active.current.cwd = work .. "/nest"
+fresh_state({}, {})
+M:create()
+check(true, exists(work .. "/nest/new/sub/f.txt"), "nested create: file made")
+M:undo()
+check(false, exists(work .. "/nest/new"), "nested create: undo trashes the folders it made")
+M:redo()
+check(true, exists(work .. "/nest/new/sub/f.txt"), "nested create: redo brings them back")
+_G.Url, ya.input, cx.active.current.cwd = real_url, real_input, real_cwd
+
+-- 14) an entry whose files are gone (created file deleted since) is dropped, not put back on top,
+-- where it would fail on every `u` and block the older entries for good
+os.execute("rm -rf " .. work .. "/stale && mkdir -p " .. work .. "/stale")
+writef(work .. "/stale/new", "R")
+fresh_state({
+  { kind = "rename", items = { { from = work .. "/stale/old", to = work .. "/stale/new" } } },
+  { kind = "create", paths = { work .. "/stale/made-then-deleted" } },
+})
+M:undo()
+check(true, (notes[1] or ""):find("dropped from history", 1, true) ~= nil, "gone entry: told it is dropped")
+M:undo()
+check("R", readf(work .. "/stale/old"), "gone entry: the rename below it is undone next")
+-- the same on the redo side: a redo whose files are gone doesn't stay on top of the redo stack
+os.execute("rm -f " .. work .. "/stale/new")
+writef(work .. "/stale/old", "R")
+fresh_state({}, {
+  { kind = "rename", items = { { from = work .. "/stale/old", to = work .. "/stale/new" } } },
+  { kind = "rename", items = { { from = work .. "/stale/vanished", to = work .. "/stale/x" } } },
+})
+M:redo()
+M:redo()
+check("R", readf(work .. "/stale/new"), "gone redo entry: the one below it is redone next")
+
+-- 12) a bulk rename is recorded and undone; yazi sends it as an Iterator userdata that only
+-- pairs() can read (indexing it fails), faked here with a table that errors on any key
+os.execute("rm -rf " .. work .. "/bulk && mkdir -p " .. work .. "/bulk")
+writef(work .. "/bulk/b1", "1")
+writef(work .. "/bulk/b2", "2")
+fresh_state({}, {})
+M.setup(_G.plugin_state)
+local changes = { [work .. "/bulk/a1"] = work .. "/bulk/b1", [work .. "/bulk/a2"] = work .. "/bulk/b2" }
+subs["bulk-rename"](setmetatable({}, {
+  __pairs = function() return next, changes, nil end,
+  __index = function(_, k) error("attempt to index userdata (" .. tostring(k) .. ")") end,
+}))
+M:undo()
+check("1", readf(work .. "/bulk/a1"), "bulk rename: undo puts a1 back")
+check("2", readf(work .. "/bulk/a2"), "bulk rename: undo puts a2 back")
+
+-- 15) a trash undo blocked by one path moves nothing, so a retry restores the copy trashed in that
+-- action, not an older trashed copy of the same path (which would then block every retry)
+local tinfo, tfiles = work .. "/xdg-data/Trash/info", work .. "/xdg-data/Trash/files"
+os.execute("rm -rf " .. work .. "/tr && mkdir -p " .. work .. "/tr " .. tinfo .. " " .. tfiles)
+local function trashed(name, path, date, body)
+  writef(tfiles .. "/" .. name, body)
+  writef(tinfo .. "/" .. name .. ".trashinfo", "[Trash Info]\nPath=" .. path .. "\nDeletionDate=" .. date .. "\n")
+end
+trashed("notes.txt", work .. "/tr/notes.txt", "2026-12-07T10:00:00", "MONDAY")
+trashed("notes.txt.2", work .. "/tr/notes.txt", "2026-12-08T10:00:01", "TUESDAY")
+trashed("a.txt", work .. "/tr/a.txt", "2026-12-08T10:00:00", "A")
+writef(work .. "/tr/a.txt", "NEW A") -- made again after the trash: in the way
+fresh_state({ { kind = "trash", paths = { work .. "/tr/notes.txt", work .. "/tr/a.txt" } } })
+M:undo()
+check(nil, readf(work .. "/tr/notes.txt"), "blocked trash undo: nothing restored")
+os.execute("rm -f " .. work .. "/tr/a.txt")
+M:undo()
+check("TUESDAY", readf(work .. "/tr/notes.txt"), "trash undo retry: the copy from that action")
+check("A", readf(work .. "/tr/a.txt"), "trash undo retry: the blocked path too")
+
+-- 16) d notes, a notes (new, empty), u, u: the second u restores the trashed notes, not the empty
+-- file the first u trashed later; the entry's time decides. A copy trashed after it still comes back
+-- when it is the only one (yazi may record the event a moment before the trash is written).
+os.execute("rm -rf " .. work .. "/tr " .. tinfo .. " " .. tfiles .. " && mkdir -p " .. work .. "/tr " .. tinfo .. " " .. tfiles)
+trashed("n.txt", work .. "/tr/n.txt", "2026-12-08T10:00:00", "MY NOTES")
+trashed("n.txt.2", work .. "/tr/n.txt", "2026-12-08T10:05:00", "")
+fresh_state({ { kind = "trash", paths = { work .. "/tr/n.txt" }, at = "2026-12-08T10:00:00" } })
+M:undo()
+check("MY NOTES", readf(work .. "/tr/n.txt"), "trash undo: the copy from that trash, not a later one")
+trashed("late.txt", work .. "/tr/late.txt", "2026-12-08T10:00:02", "LATE")
+fresh_state({ { kind = "trash", paths = { work .. "/tr/late.txt" }, at = "2026-12-08T10:00:01" } })
+M:undo()
+check("LATE", readf(work .. "/tr/late.txt"), "trash undo: a copy written just after the event")
+-- redo trashes again now, so the next undo takes that copy, not the older one
+os.execute("rm -f " .. work .. "/tr/n.txt.*")
+local entry = { kind = "trash", paths = { work .. "/tr/n.txt" }, at = "2026-12-08T10:00:00" }
+H.redo_entry(entry)
+check(true, entry.at > "2026-12-08T10:00:00", "trash redo: entry time moves to the new trash")
+fresh_state({}, {})
+subs.trash({ urls = { work .. "/tr/x" } })
+local recorded = H.load_state()[1]
+check(true, recorded ~= nil and recorded.at == os.date("%Y-%m-%dT%H:%M:%S"), "a recorded trash keeps its time")
+
+os.execute("rm -rf " .. work)
+if fails == 0 then print("ok: yazi action-history") else os.exit(1) end

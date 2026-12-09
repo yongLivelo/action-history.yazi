@@ -1,0 +1,1045 @@
+--- @since 25.12.29
+
+local MAX_HISTORY = 100
+
+local function state_dir()
+	local base = os.getenv("XDG_STATE_HOME")
+	if not base or base == "" then
+		local home = os.getenv("HOME") or ""
+		base = home .. "/.local/state"
+	end
+	return base .. "/yazi-action-history"
+end
+
+-- not ya.json_encode: it writes a non-UTF-8 file name as a byte array, which decodes to a table
+local function json_escape(s)
+	s = s:gsub("\\", "\\\\"):gsub('"', '\\"'):gsub("\n", "\\n"):gsub("\r", "\\r"):gsub("\t", "\\t")
+	return s
+end
+
+local function json_encode(v)
+	local t = type(v)
+	if t == "string" then
+		return '"' .. json_escape(v) .. '"'
+	elseif t == "number" or t == "boolean" then
+		return tostring(v)
+	elseif t == "table" then
+		local is_arr = (#v > 0) or next(v) == nil
+		if is_arr then
+			local out = {}
+			for i = 1, #v do
+				out[#out + 1] = json_encode(v[i])
+			end
+			return "[" .. table.concat(out, ",") .. "]"
+		end
+		local out = {}
+		local keys = {}
+		for k in pairs(v) do
+			keys[#keys + 1] = k
+		end
+		table.sort(keys)
+		for _, k in ipairs(keys) do
+			out[#out + 1] = json_encode(tostring(k)) .. ":" .. json_encode(v[k])
+		end
+		return "{" .. table.concat(out, ",") .. "}"
+	end
+	return "null"
+end
+
+local function json_decode(s)
+	local i = 1
+	local function skip()
+		while s:sub(i, i):match("%s") do
+			i = i + 1
+		end
+	end
+	local function parse()
+		skip()
+		local c = s:sub(i, i)
+		if c == '"' then
+			i = i + 1
+			local out = {}
+			while i <= #s do
+				local ch = s:sub(i, i)
+				if ch == '"' then
+					i = i + 1
+					return table.concat(out)
+				end
+				if ch == "\\" then
+					local n = s:sub(i + 1, i + 1)
+					if n == '"' or n == "\\" then
+						out[#out + 1] = n
+					elseif n == "n" then
+						out[#out + 1] = "\n"
+					elseif n == "r" then
+						out[#out + 1] = "\r"
+					elseif n == "t" then
+						out[#out + 1] = "\t"
+					else
+						out[#out + 1] = n
+					end
+					i = i + 2
+				else
+					out[#out + 1] = ch
+					i = i + 1
+				end
+			end
+			return table.concat(out)
+		elseif c == "{" then
+			i = i + 1
+			local obj = {}
+			skip()
+			if s:sub(i, i) == "}" then
+				i = i + 1
+				return obj
+			end
+			while i <= #s do
+				local k = parse()
+				skip()
+				if s:sub(i, i) == ":" then
+					i = i + 1
+				end
+				local v = parse()
+				if k ~= nil then
+					obj[k] = v
+				end
+				skip()
+				local d = s:sub(i, i)
+				i = i + 1
+				if d == "}" then
+					break
+				end
+			end
+			return obj
+		elseif c == "[" then
+			i = i + 1
+			local arr = {}
+			skip()
+			if s:sub(i, i) == "]" then
+				i = i + 1
+				return arr
+			end
+			while i <= #s do
+				arr[#arr + 1] = parse()
+				skip()
+				local d = s:sub(i, i)
+				i = i + 1
+				if d == "]" then
+					break
+				end
+			end
+			return arr
+		elseif c == "t" then
+			i = i + 4
+			return true
+		elseif c == "f" then
+			i = i + 5
+			return false
+		elseif c == "n" then
+			i = i + 4
+			return nil
+		else
+			local j = i
+			while s:sub(j, j):match("[%-%d%.eE%+]") do
+				j = j + 1
+			end
+			local num = tonumber(s:sub(i, j - 1))
+			i = j
+			return num
+		end
+	end
+	local ok, res = pcall(parse)
+	if ok then
+		return res
+	end
+	return nil
+end
+
+local function state_file()
+	return state_dir() .. "/history.json"
+end
+
+local function read_state_file()
+	local f = io.open(state_file(), "r")
+	if not f then
+		return ""
+	end
+	local s = f:read("*a") or ""
+	f:close()
+	return s
+end
+
+local function load_state(raw)
+	local data = json_decode(raw or read_state_file())
+	if type(data) ~= "table" then
+		return {}, {}
+	end
+	local undo = type(data.undo) == "table" and data.undo or {}
+	local redo = type(data.redo) == "table" and data.redo or {}
+	while #undo > MAX_HISTORY do
+		table.remove(undo, 1)
+	end
+	while #redo > MAX_HISTORY do
+		table.remove(redo, 1)
+	end
+	return undo, redo
+end
+
+local function save_state(undo_stack, redo_stack)
+	local path = state_file()
+	-- a temp file per save: two windows saving at once must not write into the same one
+	local tmp = ("%s.tmp.%d.%d"):format(path, os.time(), math.random(1, 2 ^ 30))
+	local f = io.open(tmp, "w")
+	if not f then
+		-- only then make the folder (a shell per save is slow; fs.create is async-only, this runs sync)
+		os.execute("mkdir -p -- '" .. state_dir():gsub("'", "'\\''") .. "'")
+		f = io.open(tmp, "w")
+		if not f then
+			return
+		end
+	end
+	local text = json_encode({ undo = undo_stack or {}, redo = redo_stack or {} })
+	-- a short write (full disk) must not replace the history with a cut-off file
+	local written = f:write(text)
+	if f:close() and written and os.rename(tmp, path) then
+		return text
+	end
+	os.remove(tmp)
+end
+
+-- Read the history file before every change: each yazi window writes the whole file, so a copy
+-- kept in memory would drop what another window recorded meanwhile. Parsing is the slow part
+-- (tens of ms with a big bulk rename in the history), so it only happens when the text differs
+-- from what this window last read or wrote.
+local function ensure_state(state)
+	local raw = read_state_file()
+	if raw ~= state._raw then
+		state._raw = raw
+		state._undo_stack, state._redo_stack = load_state(raw)
+	end
+end
+
+-- write this window's stacks and remember the text, so its next change needn't parse it again
+local function commit(state)
+	state._raw = save_state(state._undo_stack, state._redo_stack)
+end
+
+-- push onto state._undo_stack or state._redo_stack (name), keeping MAX_HISTORY; clear_redo for a new action
+local function push(state, name, entry, clear_redo)
+	ensure_state(state)
+	if clear_redo then
+		state._redo_stack = {}
+	end
+	local stack = state[name] or {}
+	state[name] = stack
+	table.insert(stack, entry)
+	if #stack > MAX_HISTORY then
+		table.remove(stack, 1)
+	end
+	commit(state)
+end
+
+local function pop(state, name)
+	ensure_state(state)
+	local stack = state[name] or {}
+	state[name] = stack
+	if #stack == 0 then
+		return nil
+	end
+	local v = table.remove(stack)
+	commit(state)
+	return v
+end
+
+local function push_undo(state, entry)
+	push(state, "_undo_stack", entry, true)
+end
+
+local pop_undo = ya.sync(function(state)
+	return pop(state, "_undo_stack")
+end)
+
+local push_undo_sync = ya.sync(function(state, entry, clear_redo)
+	push(state, "_undo_stack", entry, clear_redo)
+end)
+
+local pop_redo = ya.sync(function(state)
+	return pop(state, "_redo_stack")
+end)
+
+local push_redo_sync = ya.sync(function(state, entry)
+	push(state, "_redo_stack", entry)
+end)
+
+local get_cwd = ya.sync(function()
+	return tostring(cx.active.current.cwd)
+end)
+
+local function notify(level, msg)
+	ya.notify({
+		title = "History",
+		content = msg,
+		timeout = 3,
+		level = level,
+	})
+end
+
+local function run_cmd(program, args)
+	local output, err = Command(program):arg(args):output()
+	if err then
+		return false, tostring(err)
+	end
+	if not (output and output.status and output.status.success) then
+		local stderr = output and output.stderr or ""
+		local stdout = output and output.stdout or ""
+		local detail = stderr ~= "" and stderr or stdout
+		return false, detail ~= "" and detail:gsub("%s+$", "") or (program .. " failed")
+	end
+	return true, (output.stdout or ""):gsub("%s+$", "")
+end
+
+local function path_exists(path)
+	return fs.cha(Url(path)) ~= nil
+end
+
+local function move_path(from, to)
+	if not path_exists(from) then
+		return false, "Source missing: " .. from
+	end
+	if path_exists(to) then
+		return false, "Target already exists: " .. to
+	end
+	local parent = to:match("^(.+)/[^/]+$")
+	if parent and parent ~= "" then
+		fs.create("dir_all", Url(parent))
+	end
+	return run_cmd("mv", { "--", from, to })
+end
+
+local function tmp_name(path)
+	return path .. ".ahswap"
+end
+
+local function plan_moves(items, from_key, to_key)
+	-- skip items already in the wanted state (idempotent retry after a partial failure)
+	local pending = {}
+	local seen = {}
+	for _, it in ipairs(items) do
+		local from = it[from_key]
+		local to = it[to_key]
+		local key = from .. "\0" .. to
+		if not seen[key] then
+			seen[key] = true
+			local tmp = tmp_name(from)
+			local from_exists = path_exists(from)
+			local to_exists = path_exists(to)
+			local tmp_exists = path_exists(tmp)
+			if from_exists then
+				-- a real/leftover file at the temp name blocks the swap safely
+				if tmp_exists and to ~= tmp then
+					return nil, "Target already exists: " .. tmp
+				end
+				pending[#pending + 1] = { from = from, to = to, tmp = tmp, phase1_done = false, to_exists = to_exists }
+			elseif to_exists then
+				-- already moved; keep temp if present (ambiguous interrupted swap), never delete blindly
+				if tmp_exists then
+					return nil, "Ambiguous move state, keep both: " .. to .. " and " .. tmp
+				end
+			elseif tmp_exists then
+				-- phase 1 done, phase 2 pending
+				if to_exists then
+					return nil, "Target already exists: " .. to
+				end
+				pending[#pending + 1] = { from = from, to = to, tmp = tmp, phase1_done = true }
+			else
+				return nil, "Source missing: " .. from
+			end
+		end
+	end
+
+	-- block real collisions before moving anything
+	local source_set = {}
+	for _, it in ipairs(pending) do
+		if source_set[it.from] then
+			return nil, "Duplicate source: " .. it.from
+		end
+		source_set[it.from] = true
+	end
+	local dest_set = {}
+	for _, it in ipairs(pending) do
+		if it.to ~= it.from then
+			if dest_set[it.to] then
+				return nil, "Target already exists: " .. it.to
+			end
+			dest_set[it.to] = true
+		end
+		if it.to_exists and not source_set[it.to] and it.to ~= it.from then
+			return nil, "Target already exists: " .. it.to
+		end
+	end
+	local has_collision = false
+	for _, it in ipairs(pending) do
+		if source_set[it.to] then
+			has_collision = true
+			break
+		end
+	end
+
+	local plan = {}
+	if has_collision then
+		for _, it in ipairs(pending) do
+			if not it.phase1_done and it.from ~= it.to then
+				if path_exists(it.tmp) and it.tmp ~= it.from then
+					return nil, "Target already exists: " .. it.tmp
+				end
+				plan[#plan + 1] = { from = it.from, to = it.tmp }
+			end
+		end
+		for _, it in ipairs(pending) do
+			local src = it.from
+			if it.from ~= it.to then
+				src = it.tmp
+			end
+			if it.phase1_done then
+				src = it.tmp
+			end
+			if src ~= it.to then
+				if path_exists(it.to) and not source_set[it.to] and it.to ~= src then
+					return nil, "Target already exists: " .. it.to
+				end
+				plan[#plan + 1] = { from = src, to = it.to }
+			end
+		end
+	else
+		for _, it in ipairs(pending) do
+			if it.from ~= it.to then
+				plan[#plan + 1] = { from = it.from, to = it.to }
+			end
+		end
+	end
+	return plan, nil
+end
+
+local function apply_moves(items, from_key, to_key)
+	local plan, err = plan_moves(items, from_key, to_key)
+	if not plan then
+		return false, err
+	end
+	local moved = 0
+	for _, it in ipairs(plan) do
+		local ok, move_err = move_path(it.from, it.to)
+		if not ok then
+			return false, move_err
+		end
+		if not it.to:match("%.ahswap$") then
+			moved = moved + 1
+		end
+	end
+	return true, moved
+end
+
+local GONE = "Target file(s) no longer exist"
+
+-- an error no retry can fix (the entry's files are gone): such an entry is dropped, not put back on
+-- top, where it would fail again on every press and block every older entry for good
+local function is_gone(msg)
+	msg = tostring(msg)
+	return msg == GONE or msg:find("^Source missing: ") ~= nil or msg:find("^No matching trashed item") ~= nil
+end
+
+local function decode_trash_path(path)
+	return (path:gsub("%%(%x%x)", function(hex)
+		return string.char(tonumber(hex, 16))
+	end))
+end
+
+local function trash_info_dir()
+	local base = os.getenv("XDG_DATA_HOME")
+	if not base or base == "" then
+		local home = os.getenv("HOME") or ""
+		base = home .. "/.local/share"
+	end
+	return base .. "/Trash/info", base .. "/Trash/files"
+end
+
+local uid
+local function user_id()
+	if not uid then
+		local ok, out = run_cmd("id", { "-u" })
+		uid = ok and out or ""
+	end
+	return uid
+end
+
+-- the top of the drive a path is on (from its nearest folder that still exists)
+local function mount_top(path)
+	local dir = path:match("^(.*)/[^/]*$")
+	while dir and dir ~= "" and not path_exists(dir) do
+		dir = dir:match("^(.*)/[^/]*$")
+	end
+	local ok, top = run_cmd("stat", { "-c", "%m", "--", (dir and dir ~= "") and dir or "/" })
+	return ok and top or nil
+end
+
+-- Where a trashed copy of these paths can be: the home trash, and the trash at the top of each path's
+-- drive (`.Trash/<uid>`, `.Trash-<uid>`), which yazi's own trash uses on drives like /tmp.
+local function trash_dirs(paths)
+	local info, files = trash_info_dir()
+	local dirs, seen, tops = { { info = info, files = files } }, {}, {}
+	for _, p in ipairs(paths) do
+		-- one `stat` per folder, not per file: a big trash undo would start thousands
+		local parent = p:match("^(.*)/") or ""
+		if tops[parent] == nil then
+			tops[parent] = mount_top(p) or false
+		end
+		local top = tops[parent]
+		if top and user_id() ~= "" then
+			local root = top == "/" and "" or top
+			for _, base in ipairs({ root .. "/.Trash/" .. user_id(), root .. "/.Trash-" .. user_id() }) do
+				if not seen[base] then
+					seen[base] = true
+					dirs[#dirs + 1] = { info = base .. "/info", files = base .. "/files", top = root }
+				end
+			end
+		end
+	end
+	return dirs
+end
+
+local function normalize_path(path)
+	if type(path) ~= "string" then
+		path = tostring(path)
+	end
+	path = path:gsub("^file://", "")
+	return path
+end
+
+local function read_trash_info(path)
+	local f = io.open(path, "r")
+	if not f then
+		return nil
+	end
+	local orig, date
+	for line in f:lines() do
+		local p = line:match("^Path=(.*)$")
+		if p then
+			orig = decode_trash_path(p)
+		end
+		local d = line:match("^DeletionDate=(.*)$")
+		if d then
+			date = d
+		end
+	end
+	f:close()
+	if orig and date then
+		return { path = normalize_path(orig), date = date }
+	end
+	return nil
+end
+
+-- DeletionDate format (local time), so dates compare as strings
+local function now_stamp()
+	return os.date("%Y-%m-%dT%H:%M:%S")
+end
+
+-- before: prefer copies trashed at or before it (a trash entry's time). Without it, a copy of the same
+-- path trashed later (a new file of that name, trashed by undoing its create) would come back instead.
+-- shortcut: second resolution, so a new copy trashed in the same second as the original still wins
+local function restore_paths_from_trash(paths, before)
+	local wanted = {}
+	local norm_paths = {}
+	for _, p in ipairs(paths) do
+		local np = normalize_path(p)
+		wanted[np] = true
+		norm_paths[#norm_paths + 1] = np
+	end
+	-- idempotent: if everything is already there, nothing to restore
+	local missing = false
+	for _, p in ipairs(norm_paths) do
+		if not path_exists(p) then
+			missing = true
+			break
+		end
+	end
+	if not missing and #norm_paths > 0 then
+		return true, 0
+	end
+
+	local matches = {}
+	for _, dir in ipairs(trash_dirs(norm_paths)) do
+		local ok_ls, listing = run_cmd("ls", { "-1", dir.info })
+		if ok_ls and listing then
+			for name in tostring(listing):gmatch("[^\n]+") do
+				if name:match("%.trashinfo$") then
+					local info_path = dir.info .. "/" .. name
+					local info = read_trash_info(info_path)
+					-- a drive's own trash may hold the path relative to the drive's top
+					if info and dir.top and info.path:sub(1, 1) ~= "/" then
+						info.path = dir.top .. "/" .. info.path
+					end
+					if info and wanted[info.path] then
+						matches[#matches + 1] = {
+							orig = info.path,
+							date = info.date,
+							info = info_path,
+							file = dir.files .. "/" .. name:gsub("%.trashinfo$", ""),
+						}
+					end
+				end
+			end
+		end
+	end
+	-- newest first, but copies trashed after `before` last (still taken when nothing older is there)
+	local function late(m)
+		return before ~= nil and m.date > before
+	end
+	table.sort(matches, function(a, b)
+		if late(a) ~= late(b) then
+			return late(b)
+		end
+		return a.date > b.date
+	end)
+
+	-- pick every move before making any: a path in the way stops the undo with nothing moved, so a
+	-- retry finds the same copies (once one came back, an older trashed copy of it would block for good)
+	local moves = {}
+	local seen = {}
+	for _, m in ipairs(matches) do
+		if wanted[m.orig] and not seen[m.orig] then
+			if path_exists(m.orig) then
+				-- destination exists: only safe to skip when there is no payload left to restore
+				if path_exists(m.file) then
+					return false, "Target already exists: " .. m.orig
+				end
+				os.remove(m.info)
+				seen[m.orig] = true
+			elseif not path_exists(m.file) then
+				os.remove(m.info)
+				-- keep looking: an older matching entry may still have the payload
+			else
+				seen[m.orig] = true
+				moves[#moves + 1] = m
+			end
+		end
+	end
+
+	local restored = 0
+	for _, m in ipairs(moves) do
+		local parent = m.orig:match("^(.+)/[^/]+$")
+		if parent and parent ~= "" then
+			fs.create("dir_all", Url(parent))
+		end
+		local ok_mv, move_err = run_cmd("mv", { "--", m.file, m.orig })
+		if not ok_mv then
+			return false, move_err
+		end
+		os.remove(m.info)
+		restored = restored + 1
+	end
+
+	-- idempotent: path already present means this restore already happened
+	for _, p in ipairs(norm_paths) do
+		if not path_exists(p) then
+			return false, "No matching trashed item found for: " .. p
+		end
+	end
+	return true, restored
+end
+
+local function trash_paths(paths)
+	local existing = {}
+	for _, p in ipairs(paths) do
+		if path_exists(p) then
+			table.insert(existing, p)
+		end
+	end
+	if #existing == 0 then
+		return false, GONE
+	end
+	local args = { "trash", "--" }
+	for _, p in ipairs(existing) do
+		table.insert(args, p)
+	end
+	local ok, err = run_cmd("gio", args)
+	if ok then
+		return true
+	end
+	-- gio refuses drives like /tmp ("system internal mounts"): trash what is left the way yazi's own
+	-- trash does there, into the drive's .Trash-<uid>
+	for _, p in ipairs(existing) do
+		if path_exists(p) then
+			local top = mount_top(p)
+			if not top or user_id() == "" then
+				return false, err
+			end
+			local dir = (top == "/" and "" or top) .. "/.Trash-" .. user_id()
+			local encoded = p:gsub("[^%w/_.~-]", function(c)
+				return ("%%%02X"):format(c:byte())
+			end)
+			local moved, move_err = run_cmd("sh", {
+				"-c",
+				[[mkdir -p "$1/files" "$1/info" && chmod 700 "$1" || exit 1
+base=${2##*/}; name=$base; n=1
+set -C
+until { printf '[Trash Info]\nPath=%s\nDeletionDate=%s\n' "$3" "$(date +%Y-%m-%dT%H:%M:%S)" >"$1/info/$name.trashinfo"; } 2>/dev/null; do
+	n=$((n + 1)); name=$base.$n
+	[ "$n" -lt 1000 ] || exit 1
+done
+[ ! -e "$1/files/$name" ] && mv -- "$2" "$1/files/$name" || { rm -f -- "$1/info/$name.trashinfo"; exit 1; }]],
+				"sh",
+				dir,
+				p,
+				encoded,
+			})
+			if not moved then
+				return false, move_err
+			end
+		end
+	end
+	return true
+end
+
+-- An overwriting paste moved each original to the trash (as name.yazi-overwrite-bak): bring it back
+-- to its place once the copy is out of the way.
+local function put_back_replaced(replaced)
+	for _, r in ipairs(replaced or {}) do
+		if not path_exists(r.path) then
+			local ok, err = restore_paths_from_trash({ r.backup })
+			if ok then
+				ok, err = move_path(r.backup, r.path)
+			end
+			if not ok then
+				return false, err
+			end
+		end
+	end
+	return true
+end
+
+-- redo of an overwriting paste: send the original back to the trash before the copy returns
+local function trash_replaced(replaced)
+	for _, r in ipairs(replaced or {}) do
+		if path_exists(r.path) then
+			local ok, err = move_path(r.path, r.backup)
+			if not ok then
+				return false, err
+			end
+		end
+		if path_exists(r.backup) then
+			local ok, err = run_cmd("gio", { "trash", "--", r.backup })
+			if not ok then
+				return false, err
+			end
+		end
+	end
+	return true
+end
+
+local function undo_entry(entry)
+	if entry.kind == "rename" or entry.kind == "move" then
+		local items = {}
+		for i = #entry.items, 1, -1 do
+			items[#items + 1] = entry.items[i]
+		end
+		local ok, moved = apply_moves(items, "to", "from")
+		if not ok then
+			return false, moved
+		end
+		return true, string.format("Undid %s (%d item%s)", entry.kind, moved, moved == 1 and "" or "s")
+	elseif entry.kind == "create" or entry.kind == "paste" then
+		local ok, err = trash_paths(entry.paths)
+		-- a retry after an original failed to come back: the copies are in the trash already
+		if not ok and not (entry.replaced and err == GONE) then
+			return false, err
+		end
+		ok, err = put_back_replaced(entry.replaced)
+		if not ok then
+			return false, err
+		end
+		return true,
+			string.format("Undid %s (trashed %d item%s)", entry.kind, #entry.paths, #entry.paths == 1 and "" or "s")
+	elseif entry.kind == "trash" then
+		if not entry.paths or #entry.paths == 0 then
+			local ok, err = run_cmd("trash-undo", {})
+			if not ok then
+				return false, err
+			end
+			return true, "Restored last trashed batch"
+		end
+		-- no fallback to trash-undo here: it restores the newest batch, which may be unrelated files
+		local ok, restored = restore_paths_from_trash(entry.paths, entry.at)
+		if ok then
+			return true, string.format("Restored %d item%s", restored, restored == 1 and "" or "s")
+		end
+		return false, restored
+	end
+	return false, "Unknown history entry: " .. tostring(entry.kind)
+end
+
+local function redo_entry(entry)
+	if entry.kind == "rename" or entry.kind == "move" then
+		local ok, moved = apply_moves(entry.items, "from", "to")
+		if not ok then
+			return false, moved
+		end
+		return true, string.format("Redid %s (%d item%s)", entry.kind, moved, moved == 1 and "" or "s")
+	elseif entry.kind == "create" or entry.kind == "paste" then
+		local ok, restored = trash_replaced(entry.replaced)
+		if ok then
+			ok, restored = restore_paths_from_trash(entry.paths)
+		end
+		if ok then
+			return true, string.format("Redid %s (%d item%s)", entry.kind, restored, restored == 1 and "" or "s")
+		end
+		return false, restored
+	elseif entry.kind == "trash" then
+		if not entry.paths or #entry.paths == 0 then
+			local ok, err = run_cmd("trash-redo", {})
+			if not ok then
+				return false, err
+			end
+			return true, "Re-trashed restored batch"
+		end
+		-- no fallback to trash-redo here: it re-trashes the newest trash-undo batch, which may be unrelated files
+		local ok, err = trash_paths(entry.paths)
+		if ok then
+			entry.at = now_stamp() -- the next undo restores these copies, trashed just now
+			return true, "Re-trashed selected paths"
+		end
+		return false, err
+	end
+	return false, "Nothing to redo for " .. tostring(entry.kind)
+end
+
+local M = {}
+
+function M:setup()
+	ps.sub("rename", function(body)
+		local from = body and (body.from or body.old)
+		local to = body and (body.to or body.new)
+		if from and to then
+			push_undo(self, {
+				kind = "rename",
+				items = { { from = tostring(from), to = tostring(to) } },
+			})
+		end
+	end)
+
+	ps.sub("move", function(body)
+		local items = body and body.items
+		if items and #items > 0 then
+			local list = {}
+			for _, it in ipairs(items) do
+				table.insert(list, { from = tostring(it.from), to = tostring(it.to) })
+			end
+			table.sort(list, function(a, b)
+				return a.from < b.from
+			end)
+			push_undo(self, { kind = "move", items = list })
+		end
+	end)
+
+	ps.sub("duplicate", function(body)
+		local items = body and body.items
+		if items and #items > 0 then
+			local paths = {}
+			for _, it in ipairs(items) do
+				table.insert(paths, tostring(it.to))
+			end
+			push_undo(self, { kind = "paste", paths = paths })
+		end
+	end)
+
+	ps.sub("trash", function(body)
+		local urls = body and body.urls
+		if urls and #urls > 0 then
+			local paths = {}
+			for _, u in ipairs(urls) do
+				table.insert(paths, tostring(u))
+			end
+			push_undo(self, { kind = "trash", paths = paths, at = now_stamp() })
+		end
+	end)
+
+	ps.sub("delete", function(body)
+		local urls = body and body.urls
+		if urls and #urls > 0 then
+			local paths = {}
+			for _, u in ipairs(urls) do
+				table.insert(paths, tostring(u))
+			end
+			push_undo(self, { kind = "delete", paths = paths })
+		end
+	end)
+
+	-- the body is an Iterator (userdata, not a table) of from -> to Urls: only pairs() reads it
+	ps.sub("bulk-rename", function(body)
+		local list = {}
+		for from, to in pairs(body) do
+			table.insert(list, { from = tostring(from), to = tostring(to) })
+		end
+		-- deterministic order: handle chains/swaps predictably and idempotently
+		table.sort(list, function(a, b)
+			return a.from < b.from
+		end)
+		if #list > 0 then
+			push_undo(self, { kind = "rename", items = list })
+		end
+	end)
+end
+
+function M:create()
+	local value, event = ya.input({
+		title = "Create (trailing / for dir):",
+		pos = { "top-center", y = 3, w = 50 },
+	})
+	if event ~= 1 or not value or value == "" then
+		return
+	end
+	value = tostring(value)
+
+	local cwd = Url(get_cwd())
+	local is_dir = value:sub(-1) == "/"
+	local clean = value:gsub("/+$", "")
+	if clean == "" then
+		return
+	end
+
+	local target = cwd:join(clean)
+	if fs.cha(target) then
+		return notify("warn", "Already exists: " .. clean)
+	end
+
+	-- "new/file.txt" also makes "new": record the topmost folder made, so undo trashes it too
+	local top = tostring(target)
+	local parent = top:match("^(.+)/[^/]+$")
+	while parent and not path_exists(parent) do
+		top, parent = parent, parent:match("^(.+)/[^/]+$")
+	end
+
+	local ok, err
+	if is_dir then
+		ok, err = fs.create("dir_all", target)
+	else
+		if top ~= tostring(target) then -- some parent folders are missing
+			fs.create("dir_all", Url(tostring(target):match("^(.+)/[^/]+$")))
+		end
+		ok, err = fs.write(target, "")
+	end
+
+	if not ok then
+		return notify("error", "Create failed: " .. tostring(err))
+	end
+
+	push_undo_sync({
+		kind = "create",
+		paths = { top },
+	}, true)
+	notify("info", "Created: " .. clean)
+end
+
+function M:undo()
+	local entry = pop_undo()
+	if not entry then
+		-- Fallback to trash-undo for batches trashed outside or before this session
+		local out = Command("trash-undo"):output() or {}
+		local stdout = (out.stdout or ""):gsub("%s+$", "")
+		local stderr = (out.stderr or ""):gsub("%s+$", "")
+		-- a partial restore exits 1 but still recorded what came back: U can re-trash that
+		if stdout:find("restored: ", 1, true) then
+			push_redo_sync({ kind = "trash", paths = {} })
+		end
+		if out.status and out.status.success then
+			return notify("info", stdout ~= "" and stdout or "Restored last trashed batch")
+		end
+		local detail = (stdout ~= "" and stderr ~= "") and (stdout .. "\n" .. stderr) or (stdout .. stderr)
+		return notify("warn", detail ~= "" and detail or "Nothing to undo")
+	end
+
+	if entry.kind == "delete" then
+		-- dropped, not put back: it would sit on top and block every older entry
+		return notify("warn", "Permanent delete cannot be undone")
+	end
+	local ok, msg = undo_entry(entry)
+	if ok then
+		push_redo_sync(entry)
+		notify("info", msg)
+	elseif is_gone(msg) then
+		notify("warn", msg .. " (dropped from history)")
+	else
+		push_undo_sync(entry, false)
+		notify("error", msg)
+	end
+end
+
+function M:redo()
+	local entry = pop_redo()
+	if not entry then
+		-- no fallback to trash-redo: its batches can be days old (an undo that used trash-undo put
+		-- its own redo entry on the stack)
+		return notify("warn", "Nothing to redo")
+	end
+
+	local ok, msg = redo_entry(entry)
+	if ok then
+		push_undo_sync(entry, false)
+		notify("info", msg)
+	elseif entry.kind == "trash" and #(entry.paths or {}) == 0 and tostring(msg):find("^nothing to redo") then
+		-- trash-redo dropped that batch (its files are gone): a retry would reach an older batch
+		notify("warn", msg)
+	elseif is_gone(msg) then
+		notify("warn", msg .. " (dropped from history)")
+	else
+		push_redo_sync(entry)
+		notify("error", msg)
+	end
+end
+
+function M:entry(job)
+	local action = job.args and job.args.action
+	if action == "undo" then
+		return self:undo()
+	elseif action == "redo" then
+		return self:redo()
+	elseif action == "create" then
+		return self:create()
+	elseif action == "record" then
+		local raw = job.args and job.args.paths or ""
+		local paths = {}
+		for line in raw:gmatch("[^\n]+") do
+			if line ~= "" then
+				table.insert(paths, line)
+			end
+		end
+		local replaced = {}
+		for line in tostring(job.args.replaced or ""):gmatch("[^\n]+") do
+			local path, backup = line:match("^(.-)\t(.+)$")
+			if path then
+				table.insert(replaced, { path = path, backup = backup })
+			end
+		end
+		if #paths > 0 then
+			push_undo_sync({
+				kind = (job.args and job.args.kind) or "create",
+				paths = paths,
+				replaced = #replaced > 0 and replaced or nil,
+			}, true)
+		end
+		return
+	else
+		return notify("error", "Unknown history action: " .. tostring(action))
+	end
+end
+
+M._test = {
+	apply_moves = apply_moves,
+	plan_moves = plan_moves,
+	undo_entry = undo_entry,
+	redo_entry = redo_entry,
+	read_trash_info = read_trash_info,
+	load_state = load_state,
+	save_state = save_state,
+	state_file = state_file,
+}
+
+return M
