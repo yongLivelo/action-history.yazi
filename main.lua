@@ -219,9 +219,21 @@ local function ensure_state(state)
 	end
 end
 
+local function notify(level, msg)
+	ya.notify({
+		title = "History",
+		content = msg,
+		timeout = 3,
+		level = level,
+	})
+end
+
 -- write this window's stacks and remember the text, so its next change needn't parse it again
 local function commit(state)
 	state._raw = save_state(state._undo_stack, state._redo_stack)
+	if not state._raw then
+		notify("error", "Could not save undo history: " .. state_file())
+	end
 end
 
 -- push onto state._undo_stack or state._redo_stack (name), keeping MAX_HISTORY; clear_redo for a new action
@@ -288,15 +300,6 @@ end)
 local get_cwd = ya.sync(function()
 	return tostring(cx.active.current.cwd)
 end)
-
-local function notify(level, msg)
-	ya.notify({
-		title = "History",
-		content = msg,
-		timeout = 3,
-		level = level,
-	})
-end
 
 local function run_cmd(program, args)
 	local output, err = Command(program):arg(args):output()
