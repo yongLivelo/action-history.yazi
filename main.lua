@@ -434,10 +434,17 @@ local function plan_moves(items, from_key, to_key)
 	return plan, nil
 end
 
+local GONE = "Target file(s) no longer exist"
+
 local function apply_moves(items, from_key, to_key)
 	local plan, err = plan_moves(items, from_key, to_key)
 	if not plan then
 		return false, err
+	end
+	-- nothing left to move: the entry's files are gone and another file holds the old name (a retry
+	-- after a partial failure always has a move left), so "success" would make redo move that file
+	if #plan == 0 then
+		return false, GONE
 	end
 	local moved = 0
 	for _, it in ipairs(plan) do
@@ -451,8 +458,6 @@ local function apply_moves(items, from_key, to_key)
 	end
 	return true, moved
 end
-
-local GONE = "Target file(s) no longer exist"
 
 -- an error no retry can fix (the entry's files are gone): such an entry is dropped, not put back on
 -- top, where it would fail again on every press and block every older entry for good

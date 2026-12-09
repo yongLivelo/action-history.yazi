@@ -393,8 +393,17 @@ fresh_state({}, {
 M:redo()
 M:redo()
 check("R", readf(work .. "/stale/new"), "gone redo entry: the one below it is redone next")
+-- the renamed file is gone and another file took the old name: undo moves nothing, so it is dropped,
+-- not counted as done (redo would then rename that other file)
+os.execute("rm -rf " .. work .. "/stale && mkdir -p " .. work .. "/stale")
+writef(work .. "/stale/report.txt", "OTHER")
+fresh_state({ { kind = "rename", items = { { from = work .. "/stale/report.txt", to = work .. "/stale/report-old.txt" } } } })
+M:undo()
+check(true, (notes[1] or ""):find("dropped from history", 1, true) ~= nil, "nothing to move: dropped")
+M:redo()
+check("OTHER", readf(work .. "/stale/report.txt"), "nothing to move: redo leaves the other file alone")
 
--- 12) a bulk rename is recorded and undone; yazi sends it as an Iterator userdata that only
+-- 14b) a bulk rename is recorded and undone; yazi sends it as an Iterator userdata that only
 -- pairs() can read (indexing it fails), faked here with a table that errors on any key
 os.execute("rm -rf " .. work .. "/bulk && mkdir -p " .. work .. "/bulk")
 writef(work .. "/bulk/b1", "1")
