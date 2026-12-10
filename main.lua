@@ -297,8 +297,14 @@ local release = ya.sync(function(state)
 	state._busy = nil
 end)
 
+-- a Url's file path: in search results tostring gives "search://kw:1:1//dir/f", which mv and the trash
+-- can't use (a plain string has no .path)
+local function path_of(u)
+	return tostring(u.path or u)
+end
+
 local get_cwd = ya.sync(function()
-	return tostring(cx.active.current.cwd)
+	return path_of(cx.active.current.cwd)
 end)
 
 local function run_cmd(program, args)
@@ -901,7 +907,7 @@ function M:setup()
 		if from and to then
 			push_undo(self, {
 				kind = "rename",
-				items = { { from = tostring(from), to = tostring(to) } },
+				items = { { from = path_of(from), to = path_of(to) } },
 			})
 		end
 	end)
@@ -911,7 +917,7 @@ function M:setup()
 		if items and #items > 0 then
 			local list = {}
 			for _, it in ipairs(items) do
-				table.insert(list, { from = tostring(it.from), to = tostring(it.to) })
+				table.insert(list, { from = path_of(it.from), to = path_of(it.to) })
 			end
 			table.sort(list, function(a, b)
 				return a.from < b.from
@@ -925,7 +931,7 @@ function M:setup()
 		if items and #items > 0 then
 			local paths = {}
 			for _, it in ipairs(items) do
-				table.insert(paths, tostring(it.to))
+				table.insert(paths, path_of(it.to))
 			end
 			push_undo(self, { kind = "paste", paths = paths })
 		end
@@ -936,7 +942,7 @@ function M:setup()
 		if urls and #urls > 0 then
 			local paths = {}
 			for _, u in ipairs(urls) do
-				table.insert(paths, tostring(u))
+				table.insert(paths, path_of(u))
 			end
 			push_undo(self, { kind = "trash", paths = paths, at = now_stamp() })
 		end
@@ -947,7 +953,7 @@ function M:setup()
 		if urls and #urls > 0 then
 			local paths = {}
 			for _, u in ipairs(urls) do
-				table.insert(paths, tostring(u))
+				table.insert(paths, path_of(u))
 			end
 			push_undo(self, { kind = "delete", paths = paths })
 		end
@@ -957,7 +963,7 @@ function M:setup()
 	ps.sub("bulk-rename", function(body)
 		local list = {}
 		for from, to in pairs(body) do
-			table.insert(list, { from = tostring(from), to = tostring(to) })
+			table.insert(list, { from = path_of(from), to = path_of(to) })
 		end
 		-- deterministic order: handle chains/swaps predictably and idempotently
 		table.sort(list, function(a, b)

@@ -473,6 +473,20 @@ M:undo()
 check("1", readf(work .. "/bulk/a1"), "bulk rename: undo puts a1 back")
 check("2", readf(work .. "/bulk/a2"), "bulk rename: undo puts a2 back")
 
+-- 14c) in search results yazi's Urls print as search://kw:1:1//dir/f: the file path is recorded
+local function search_url(p)
+  return setmetatable({ path = p }, { __tostring = function() return "search://kw:1:1/" .. p end })
+end
+os.execute("rm -rf " .. work .. "/srch && mkdir -p " .. work .. "/srch")
+writef(work .. "/srch/new", "S")
+fresh_state({}, {})
+M.setup(_G.plugin_state)
+subs.rename({ from = search_url(work .. "/srch/old"), to = search_url(work .. "/srch/new") })
+M:undo()
+check("S", readf(work .. "/srch/old"), "search view rename: undo puts it back")
+subs.trash({ urls = { search_url(work .. "/srch/old") } })
+check(work .. "/srch/old", H.load_state()[1].paths[1], "search view trash: file path recorded")
+
 -- 15) a trash undo blocked by one path moves nothing, so a retry restores the copy trashed in that
 -- action, not an older trashed copy of the same path (which would then block every retry)
 local tinfo, tfiles = work .. "/xdg-data/Trash/info", work .. "/xdg-data/Trash/files"
