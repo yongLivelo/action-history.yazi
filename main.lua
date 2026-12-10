@@ -342,6 +342,17 @@ local function plan_moves(items, from_key, to_key)
 	-- skip items already in the wanted state (idempotent retry after a partial failure)
 	local pending = {}
 	local seen = {}
+	-- p is the target of an item already moved: a swap cut off after that move left p's own file at
+	-- its temp name, so phase 1 of the item moving p is done
+	local function moved_in(p)
+		for _, o in ipairs(items) do
+			local f = o[from_key]
+			if o[to_key] == p and not path_exists(f) and not path_exists(tmp_name(f)) then
+				return true
+			end
+		end
+		return false
+	end
 	for _, it in ipairs(items) do
 		local from = it[from_key]
 		local to = it[to_key]
@@ -354,10 +365,13 @@ local function plan_moves(items, from_key, to_key)
 			local tmp_exists = path_exists(tmp)
 			if from_exists then
 				-- a real/leftover file at the temp name blocks the swap safely
-				if tmp_exists and to ~= tmp then
+				if tmp_exists and to ~= tmp and moved_in(from) then
+					pending[#pending + 1] = { from = from, to = to, tmp = tmp, phase1_done = true }
+				elseif tmp_exists and to ~= tmp then
 					return nil, "Target already exists: " .. tmp
+				else
+					pending[#pending + 1] = { from = from, to = to, tmp = tmp, phase1_done = false, to_exists = to_exists }
 				end
-				pending[#pending + 1] = { from = from, to = to, tmp = tmp, phase1_done = false, to_exists = to_exists }
 			elseif to_exists then
 				-- already moved; keep temp if present (ambiguous interrupted swap), never delete blindly
 				if tmp_exists then
@@ -404,7 +418,7 @@ local function plan_moves(items, from_key, to_key)
 	if has_collision then
 		for _, it in ipairs(pending) do
 			if not it.phase1_done and it.from ~= it.to then
-				plan[#plan + 1] = { from = it.from, to = it.tmp }
+				plan[#plan + 1] = { from = it.from, to = it.tmp, is_tmp = true }
 			end
 		end
 		for _, it in ipairs(pending) do
@@ -421,7 +435,9 @@ local function plan_moves(items, from_key, to_key)
 		end
 	else
 		for _, it in ipairs(pending) do
-			if it.from ~= it.to then
+			if it.phase1_done then
+				plan[#plan + 1] = { from = it.tmp, to = it.to }
+			elseif it.from ~= it.to then
 				plan[#plan + 1] = { from = it.from, to = it.to }
 			end
 		end
@@ -447,7 +463,7 @@ local function apply_moves(items, from_key, to_key)
 		if not ok then
 			return false, move_err
 		end
-		if not it.to:match("%.ahswap$") then
+		if not it.is_tmp then
 			moved = moved + 1
 		end
 	end

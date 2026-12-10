@@ -139,6 +139,20 @@ check(true, ok, "swap ok")
 check("B", readf(work.."/swap/a.txt"), "swap a has B")
 check("A", readf(work.."/swap/b.txt"), "swap b has A")
 
+-- 1b) a swap cut off after its first final move (a gone, b holds A, B at b.ahswap): a retry finishes it
+os.execute("rm -rf " .. work .. "/swap && mkdir -p " .. work .. "/swap")
+writef(work.."/swap/b.txt", "A")
+writef(work.."/swap/b.txt.ahswap", "B")
+ok, moved = H.apply_moves({{from=work.."/swap/a.txt", to=work.."/swap/b.txt"}, {from=work.."/swap/b.txt", to=work.."/swap/a.txt"}}, "from", "to")
+check(true, ok, "interrupted swap: retry works")
+check("B", readf(work.."/swap/a.txt"), "interrupted swap: a has B")
+check("A", readf(work.."/swap/b.txt"), "interrupted swap: b has A")
+check(nil, readf(work.."/swap/b.txt.ahswap"), "interrupted swap: no temp left")
+-- 1c) a real target named *.ahswap counts as a moved item
+writef(work.."/swap/x", "X")
+ok, moved = H.apply_moves({{from=work.."/swap/x", to=work.."/swap/y.ahswap"}}, "from", "to")
+check(1, moved, "target named .ahswap: counted")
+
 -- 2) chain a->b->c
 os.execute("rm -rf " .. work .. "/chain && mkdir -p " .. work .. "/chain")
 writef(work.."/chain/a", "A")
@@ -490,7 +504,7 @@ trashed("c.txt.2", work .. "/tr/c.txt", "2099-01-01T00:00:00", "ORIGINAL")
 H.redo_entry(centry)
 check("CREATED", readf(work .. "/tr/c.txt"), "create redo: the copy its undo trashed")
 
--- 16b) a file trashed in a folder reached through a symlink: the trash records the real path
+-- 16d) a file trashed in a folder reached through a symlink: the trash records the real path
 os.execute("mkdir -p " .. work .. "/realdir && ln -s " .. work .. "/realdir " .. work .. "/linkdir")
 local realdir = io.popen("realpath " .. work .. "/realdir"):read("*l")
 trashed("viasym.txt", realdir .. "/viasym.txt", "2026-12-08T10:00:00", "SYM")
