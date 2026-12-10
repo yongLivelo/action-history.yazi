@@ -353,6 +353,14 @@ local function plan_moves(items, from_key, to_key)
 		end
 		return false
 	end
+	local function is_source(p)
+		for _, o in ipairs(items) do
+			if o[from_key] == p then
+				return true
+			end
+		end
+		return false
+	end
 	for _, it in ipairs(items) do
 		local from = it[from_key]
 		local to = it[to_key]
@@ -374,7 +382,10 @@ local function plan_moves(items, from_key, to_key)
 				end
 			elseif to_exists then
 				-- already moved; keep temp if present (ambiguous interrupted swap), never delete blindly
-				if tmp_exists then
+				-- unless `to` is still to be moved itself: a swap cut off in phase 1, before `to` went to its temp
+				if tmp_exists and is_source(to) and not path_exists(tmp_name(to)) then
+					pending[#pending + 1] = { from = from, to = to, tmp = tmp, phase1_done = true }
+				elseif tmp_exists then
 					return nil, "Ambiguous move state, keep both: " .. to .. " and " .. tmp
 				end
 			elseif tmp_exists then
