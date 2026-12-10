@@ -418,6 +418,11 @@ M:undo()
 check(false, exists(work .. "/nest/new"), "nested create: undo trashes the folders it made")
 M:redo()
 check(true, exists(work .. "/nest/new/sub/f.txt"), "nested create: redo brings them back")
+-- a doubled slash: the folder made is recorded as "dd", the name the trash lists it under
+ya.input = function() return "dd//f.txt", 1 end
+fresh_state({}, {})
+M:create()
+check(work .. "/nest/dd", (H.load_state()[1] or { paths = {} }).paths[1], "doubled slash: records the folder made")
 -- the file can't be written: the folders made for it are removed again
 local real_write = fs.write
 fs.write = function() return false, "denied" end

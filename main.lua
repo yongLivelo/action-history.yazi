@@ -1024,7 +1024,8 @@ function M:create()
 	end
 	cwd = Url(cwd)
 	local is_dir = value:sub(-1) == "/"
-	local clean = value:gsub("/+$", "")
+	-- "a//b" would record "a/" as the folder made, which the trash lists as "a": redo couldn't find it
+	local clean = value:gsub("/+", "/"):gsub("/$", "")
 	if clean == "" then
 		return
 	end
