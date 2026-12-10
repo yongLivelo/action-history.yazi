@@ -723,7 +723,7 @@ local function trash_paths(paths)
 	end
 	local ok, err = run_cmd("gio", args)
 	if ok then
-		return true
+		return true, #existing
 	end
 	-- gio refuses drives like /tmp ("system internal mounts"): trash what is left the way yazi's own
 	-- trash does there, into the drive's .Trash-<uid>
@@ -757,7 +757,7 @@ done
 			end
 		end
 	end
-	return true
+	return true, #existing
 end
 
 -- An overwriting paste moved each original to the trash (as name.yazi-overwrite-bak): bring it back
@@ -810,6 +810,7 @@ local function undo_entry(entry)
 	elseif entry.kind == "create" or entry.kind == "paste" then
 		local at = now_stamp()
 		local ok, err = trash_paths(entry.paths)
+		local trashed = ok and err
 		-- a retry after an original failed to come back: the copies are in the trash already
 		if not ok and not (entry.replaced and err == GONE) then
 			return false, err
@@ -822,8 +823,9 @@ local function undo_entry(entry)
 		if not ok then
 			return false, err
 		end
+		local n = trashed or 0
 		return true,
-			string.format("Undid %s (trashed %d item%s)", entry.kind, #entry.paths, #entry.paths == 1 and "" or "s")
+			string.format("Undid %s (trashed %d item%s%s)", entry.kind, n, n == 1 and "" or "s", gone_since(trashed and #entry.paths - n))
 	elseif entry.kind == "trash" then
 		if not entry.paths or #entry.paths == 0 then
 			local ok, err = run_cmd("trash-undo", {})

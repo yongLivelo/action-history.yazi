@@ -557,6 +557,12 @@ trashed("c.txt.2", work .. "/tr/c.txt", "2099-01-01T00:00:00", "ORIGINAL")
 H.redo_entry(centry)
 check("CREATED", readf(work .. "/tr/c.txt"), "create redo: the copy its undo trashed")
 
+-- 16f) undo of a paste with one copy deleted since counts only the copy it trashed
+writef(work .. "/tr/p1.txt", "P1")
+local pok, pmsg = H.undo_entry({ kind = "paste", paths = { work .. "/tr/p1.txt", work .. "/tr/p2.txt" } })
+check(true, pok, "paste undo with a copy gone: succeeds")
+check("Undid paste (trashed 1 item, 1 gone since)", pmsg, "paste undo with a copy gone: count")
+
 -- 16d) a file trashed in a folder reached through a symlink: the trash records the real path
 os.execute("mkdir -p " .. work .. "/realdir && ln -s " .. work .. "/realdir " .. work .. "/linkdir")
 local realdir = io.popen("realpath " .. work .. "/realdir"):read("*l")
