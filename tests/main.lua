@@ -485,6 +485,16 @@ ok = H.undo_entry({ kind = "trash", paths = { work .. "/tr/two\nlines" }, at = "
 check(true, ok, "trash undo: a name with a newline is restored")
 check("NL", readf(work .. "/tr/two\nlines"), "trash undo: a name with a newline comes back")
 
+-- 16e) one of two trashed files was emptied from the trash: the other comes back and redo can re-trash it
+os.execute("rm -rf " .. work .. "/tr " .. tinfo .. " " .. tfiles .. " && mkdir -p " .. work .. "/tr " .. tinfo .. " " .. tfiles)
+trashed("kept.txt", work .. "/tr/kept.txt", "2026-12-08T10:00:00", "KEPT")
+fresh_state({ { kind = "trash", paths = { work .. "/tr/kept.txt", work .. "/tr/emptied.txt" }, at = "2026-12-08T10:00:00" } })
+M:undo()
+check("KEPT", readf(work .. "/tr/kept.txt"), "partial trash undo: the copy left comes back")
+check(true, (notes[1] or ""):find("1 no longer in the trash", 1, true) ~= nil, "partial trash undo: says one is gone")
+M:redo()
+check(nil, readf(work .. "/tr/kept.txt"), "partial trash undo: redo trashes it again")
+
 -- 16b) the path came back as another file meanwhile: undo fails and keeps it, redo doesn't trash it
 os.execute("rm -rf " .. work .. "/tr " .. tinfo .. " " .. tfiles .. " && mkdir -p " .. work .. "/tr " .. tinfo .. " " .. tfiles)
 trashed("same.txt", work .. "/tr/same.txt", "2026-12-08T10:00:00", "ORIGINAL")

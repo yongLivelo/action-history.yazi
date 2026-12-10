@@ -666,13 +666,22 @@ local function restore_paths_from_trash(paths, before)
 		restored = restored + 1
 	end
 
-	-- idempotent: path already present means this restore already happened
+	-- idempotent: path already present means this restore already happened. Paths gone from the trash
+	-- fail the entry only when all are: else what came back would lose its redo with the dropped entry
+	local missing = 0
 	for _, p in ipairs(paths) do
 		if not path_exists(p) then
-			return false, "No matching trashed item found for: " .. p
+			missing = missing + 1
 		end
 	end
-	return true, restored
+	if missing == #paths then
+		return false, "No matching trashed item found for: " .. paths[1]
+	end
+	return true, restored, missing
+end
+
+local function gone_note(missing)
+	return (missing or 0) > 0 and (", %d no longer in the trash"):format(missing) or ""
 end
 
 local function trash_paths(paths)
@@ -801,9 +810,9 @@ local function undo_entry(entry)
 			return true, "Restored last trashed batch"
 		end
 		-- no fallback to trash-undo here: it restores the newest batch, which may be unrelated files
-		local ok, restored = restore_paths_from_trash(entry.paths, entry.at)
+		local ok, restored, missing = restore_paths_from_trash(entry.paths, entry.at)
 		if ok then
-			return true, string.format("Restored %d item%s", restored, restored == 1 and "" or "s")
+			return true, string.format("Restored %d item%s%s", restored, restored == 1 and "" or "s", gone_note(missing))
 		end
 		return false, restored
 	end
@@ -818,12 +827,13 @@ local function redo_entry(entry)
 		end
 		return true, string.format("Redid %s (%d item%s)", entry.kind, moved, moved == 1 and "" or "s")
 	elseif entry.kind == "create" or entry.kind == "paste" then
-		local ok, restored = trash_replaced(entry.replaced)
+		local ok, restored, missing = trash_replaced(entry.replaced)
 		if ok then
-			ok, restored = restore_paths_from_trash(entry.paths, entry.at)
+			ok, restored, missing = restore_paths_from_trash(entry.paths, entry.at)
 		end
 		if ok then
-			return true, string.format("Redid %s (%d item%s)", entry.kind, restored, restored == 1 and "" or "s")
+			return true,
+				string.format("Redid %s (%d item%s%s)", entry.kind, restored, restored == 1 and "" or "s", gone_note(missing))
 		end
 		return false, restored
 	elseif entry.kind == "trash" then
