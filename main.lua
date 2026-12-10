@@ -772,8 +772,9 @@ done
 end
 
 -- An overwriting paste moved each original to the trash (as name.yazi-overwrite-bak): bring it back
--- to its place once the copy is out of the way.
+-- to its place once the copy is out of the way. Returns how many were emptied from the trash since.
 local function put_back_replaced(replaced)
+	local gone = 0
 	for _, r in ipairs(replaced or {}) do
 		if not path_exists(r.path) then
 			-- a retry after the move back failed: the backup is out of the trash already
@@ -781,15 +782,20 @@ local function put_back_replaced(replaced)
 			if not path_exists(r.backup) then
 				ok, err = restore_paths_from_trash({ r.backup })
 			end
-			if ok then
-				ok, err = move_path(r.backup, r.path)
-			end
-			if not ok then
-				return false, err
+			-- emptied from the trash: the other originals still come back, and the copies' undo stands
+			if not ok and is_gone(err) then
+				gone = gone + 1
+			else
+				if ok then
+					ok, err = move_path(r.backup, r.path)
+				end
+				if not ok then
+					return false, err
+				end
 			end
 		end
 	end
-	return true
+	return true, gone
 end
 
 -- redo of an overwriting paste: send the original back to the trash before the copy returns
@@ -834,13 +840,21 @@ local function undo_entry(entry)
 		if ok then
 			entry.at = at
 		end
-		ok, err = put_back_replaced(entry.replaced)
+		local lost
+		ok, lost = put_back_replaced(entry.replaced)
 		if not ok then
-			return false, err
+			return false, lost
 		end
 		local n = trashed or 0
 		return true,
-			string.format("Undid %s (trashed %d item%s%s)", entry.kind, n, n == 1 and "" or "s", gone_since(trashed and #entry.paths - n))
+			string.format(
+				"Undid %s (trashed %d item%s%s%s)",
+				entry.kind,
+				n,
+				n == 1 and "" or "s",
+				gone_since(trashed and #entry.paths - n),
+				lost > 0 and (", %d overwritten no longer in the trash"):format(lost) or ""
+			)
 	elseif entry.kind == "trash" then
 		if not entry.paths or #entry.paths == 0 then
 			local ok, err = run_cmd("trash-undo", {})

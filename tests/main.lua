@@ -617,6 +617,16 @@ writef(work .. "/tr/ow.txt.yazi-overwrite-bak", "ORIG")
 ok = H.undo_entry({ kind = "paste", paths = { work .. "/tr/ow.txt" }, replaced = { { path = work .. "/tr/ow.txt", backup = work .. "/tr/ow.txt.yazi-overwrite-bak" } } })
 check(true, ok, "overwrite undo retry: works")
 check("ORIG", readf(work .. "/tr/ow.txt"), "overwrite undo retry: original back in place")
+-- one of two originals was emptied from the trash: the other still comes back and the entry keeps its redo
+os.execute("rm -rf " .. work .. "/tr " .. tinfo .. " " .. tfiles .. " && mkdir -p " .. work .. "/tr " .. tinfo .. " " .. tfiles)
+writef(work .. "/tr/p1", "COPY1")
+writef(work .. "/tr/p2", "COPY2")
+trashed("p2.yazi-overwrite-bak", work .. "/tr/p2.yazi-overwrite-bak", "2026-12-08T10:00:00", "ORIG2")
+ok = H.undo_entry({ kind = "paste", paths = { work .. "/tr/p1", work .. "/tr/p2" }, replaced = {
+  { path = work .. "/tr/p1", backup = work .. "/tr/p1.yazi-overwrite-bak" },
+  { path = work .. "/tr/p2", backup = work .. "/tr/p2.yazi-overwrite-bak" } } })
+check(true, ok, "overwrite undo, one original emptied: works")
+check("ORIG2", readf(work .. "/tr/p2"), "overwrite undo, one original emptied: the other is back")
 
 -- 16d) a file trashed in a folder reached through a symlink: the trash records the real path
 os.execute("mkdir -p " .. work .. "/realdir && ln -s " .. work .. "/realdir " .. work .. "/linkdir")
