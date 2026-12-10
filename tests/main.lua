@@ -673,5 +673,33 @@ calls = {}
 M:entry({ args = { action = "undo" } })
 check("trash-undo", table.concat(calls, " "), "busy: freed once the first undo ends")
 
+-- 17) a trash whose copy came back another way (trash-undo in a terminal) while an older copy of the
+-- path sits in the trash: u drops the entry instead of blocking on it, and never restores the old copy
+os.execute("rm -rf " .. work .. "/tr " .. tinfo .. " " .. tfiles .. " && mkdir -p " .. work .. "/tr " .. tinfo .. " " .. tfiles)
+trashed("old.txt", work .. "/tr/old.txt", "2026-12-01T10:00:00", "LAST WEEK")
+writef(work .. "/tr/old.txt", "TODAY")
+fresh_state({ { kind = "create", paths = { work .. "/tr/older" } }, { kind = "trash", paths = { work .. "/tr/old.txt" }, at = "2026-12-08T10:00:00" } })
+notes = {}
+M:undo()
+check(true, (notes[1] or ""):find("dropped from history", 1, true) ~= nil, "copy back another way: dropped, not blocking")
+check(1, #H.load_state(), "copy back another way: the older entry is next")
+check("TODAY", readf(work .. "/tr/old.txt"), "copy back another way: the file is untouched")
+os.execute("rm -f " .. work .. "/tr/old.txt")
+ok = H.undo_entry({ kind = "trash", paths = { work .. "/tr/old.txt" }, at = "2026-12-08T10:00:00" })
+check(false, ok, "trash undo: never restores a copy trashed before the entry")
+check(nil, readf(work .. "/tr/old.txt"), "trash undo: the older copy stays in the trash")
+-- a retry of an undo that trashed some copies before failing keeps that first try's time, so redo
+-- still finds the copies trashed then
+trashed("first.txt", work .. "/tr/first.txt", "2026-12-08T10:00:00", "FIRST")
+writef(work .. "/tr/second.txt", "SECOND")
+local rentry = { kind = "create", paths = { work .. "/tr/first.txt", work .. "/tr/second.txt" }, try_at = "2026-12-08T10:00:00" }
+H.undo_entry(rentry)
+check("2026-12-08T10:00:00", rentry.at, "undo retry: keeps the first try's time")
+check(nil, rentry.try_at, "undo retry: try time cleared once it worked")
+ok = H.redo_entry(rentry)
+check(true, ok, "undo retry: redo works")
+check("FIRST", readf(work .. "/tr/first.txt"), "undo retry: redo brings back the copy from the first try")
+check("SECOND", readf(work .. "/tr/second.txt"), "undo retry: redo brings back the copy from the retry")
+
 os.execute("rm -rf " .. work)
 if fails == 0 then print("ok: yazi action-history") else os.exit(1) end

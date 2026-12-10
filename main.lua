@@ -629,7 +629,9 @@ local function restore_paths_from_trash(paths, before)
 					if info and dir.top and info.path:sub(1, 1) ~= "/" then
 						info.path = dir.top .. "/" .. info.path
 					end
-					if info and wanted[info.path] then
+					-- a copy trashed before `before` is not from this trash: restoring it would bring back an
+					-- older version, or block the undo when this trash's copy came back another way
+					if info and wanted[info.path] and not (before and info.date < before) then
 						matches[#matches + 1] = {
 							orig = wanted[info.path],
 							date = info.date,
@@ -642,16 +644,10 @@ local function restore_paths_from_trash(paths, before)
 		end
 	end
 	-- `before` is taken just before the trash is written (yazi sends the event first), so that trash's
-	-- copy is the oldest one at or after it; copies trashed later come after it. Without a match
-	-- there (or without `before`), the newest copy.
-	local function after(m)
-		return before ~= nil and m.date >= before
-	end
+	-- copy is the oldest one at or after it; copies trashed later come after it. Without `before`,
+	-- the newest copy.
 	table.sort(matches, function(a, b)
-		if after(a) ~= after(b) then
-			return after(a)
-		end
-		if after(a) then
+		if before then
 			return a.date < b.date
 		end
 		return a.date > b.date
@@ -829,16 +825,18 @@ local function undo_entry(entry)
 		end
 		return true, string.format("Undid %s (%d item%s%s)", entry.kind, moved, moved == 1 and "" or "s", gone_since(missing))
 	elseif entry.kind == "create" or entry.kind == "paste" then
-		local at = now_stamp()
+		-- a retry keeps the first try's time: copies trashed then are not older than the entry's time
+		local at = entry.try_at or now_stamp()
 		local ok, err = trash_paths(entry.paths)
 		local trashed = ok and err
 		-- a retry after an original failed to come back: the copies are in the trash already
 		if not ok and not (entry.replaced and err == GONE) then
+			entry.try_at = at
 			return false, err
 		end
 		-- as a trash entry's time: redo picks these copies, not a later trash of the same path
 		if ok then
-			entry.at = at
+			entry.at, entry.try_at = at, nil
 		end
 		local lost
 		ok, lost = put_back_replaced(entry.replaced)
@@ -904,12 +902,13 @@ local function redo_entry(entry)
 		end
 		-- no fallback to trash-redo here: it re-trashes the newest trash-undo batch, which may be unrelated files
 		-- taken before the trash, like a recorded trash: the next undo restores these copies
-		local at = now_stamp()
+		local at = entry.try_at or now_stamp() -- a retry keeps the first try's time, as in undo
 		local ok, err = trash_paths(entry.paths)
 		if ok then
-			entry.at = at
+			entry.at, entry.try_at = at, nil
 			return true, "Re-trashed selected paths"
 		end
+		entry.try_at = at
 		return false, err
 	end
 	return false, "Nothing to redo for " .. tostring(entry.kind)
