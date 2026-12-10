@@ -27,8 +27,10 @@ local fake = { ["trash-undo"] = "restored: some other file", ["trash-redo"] = "t
 
 local subs = {}
 _G.ps = { sub = function(kind, fn) subs[kind] = fn end }
-_G.cx = { active = { current = { cwd = work } } }
-_G.Url = function(p) return { path = p, spec = { is_regular = true, is_search = false } } end
+_G.Url = function(p)
+  return { path = p, spec = { is_regular = true, is_search = false }, join = function(_, c) return _G.Url(p .. "/" .. c) end }
+end
+_G.cx = { active = { current = { cwd = _G.Url(work) } } }
 _G.ya = {
   -- one plugin state shared by every synced function, as in yazi
   sync = function(fn) return function(...) return fn(_G.plugin_state, ...) end end,
@@ -408,7 +410,7 @@ _G.Url = function(p)
   return setmetatable(u, { __tostring = function() return p end })
 end
 ya.input = function() return "new/sub/f.txt", 1 end
-cx.active.current.cwd = work .. "/nest"
+cx.active.current.cwd = _G.Url(work .. "/nest")
 fresh_state({}, {})
 M:create()
 check(true, exists(work .. "/nest/new/sub/f.txt"), "nested create: file made")
@@ -464,7 +466,7 @@ writef(work .. "/bulk/b1", "1")
 writef(work .. "/bulk/b2", "2")
 fresh_state({}, {})
 M.setup(_G.plugin_state)
-local changes = { [work .. "/bulk/a1"] = work .. "/bulk/b1", [work .. "/bulk/a2"] = work .. "/bulk/b2" }
+local changes = { [Url(work .. "/bulk/a1")] = Url(work .. "/bulk/b1"), [Url(work .. "/bulk/a2")] = Url(work .. "/bulk/b2") }
 subs["bulk-rename"](setmetatable({}, {
   __pairs = function() return next, changes, nil end,
   __index = function(_, k) error("attempt to index userdata (" .. tostring(k) .. ")") end,
@@ -475,7 +477,7 @@ check("2", readf(work .. "/bulk/a2"), "bulk rename: undo puts a2 back")
 
 -- 14c) in search results yazi's Urls print as search://kw:1:1//dir/f: the file path is recorded
 local function search_url(p)
-  return setmetatable({ path = p }, { __tostring = function() return "search://kw:1:1/" .. p end })
+  return setmetatable({ path = p, spec = { is_search = true } }, { __tostring = function() return "search://kw:1:1/" .. p end })
 end
 os.execute("rm -rf " .. work .. "/srch && mkdir -p " .. work .. "/srch")
 writef(work .. "/srch/new", "S")
@@ -486,6 +488,23 @@ M:undo()
 check("S", readf(work .. "/srch/old"), "search view rename: undo puts it back")
 subs.trash({ urls = { search_url(work .. "/srch/old") } })
 check(work .. "/srch/old", H.load_state()[1].paths[1], "search view trash: file path recorded")
+-- a remote Url's path names an unrelated local file: undo would move or trash that, so nothing is recorded
+local function remote_url(p)
+  return setmetatable({ path = p, spec = { is_regular = false, is_search = false } },
+    { __tostring = function() return "sftp://host/" .. p end })
+end
+fresh_state({}, {})
+subs.rename({ from = remote_url(work .. "/srch/old"), to = remote_url(work .. "/srch/x") })
+subs.trash({ urls = { remote_url(work .. "/srch/old") } })
+subs.move({ items = { { from = remote_url(work .. "/srch/old"), to = Url(work .. "/srch/y") } } })
+subs.duplicate({ items = { { from = Url(work .. "/srch/old"), to = remote_url(work .. "/srch/old") } } })
+check(0, #H.load_state(), "remote Urls: nothing recorded")
+local real_cwd2, real_input2 = cx.active.current.cwd, ya.input
+cx.active.current.cwd = remote_url(work .. "/srch")
+ya.input = function() return "made", 1 end
+M:create()
+check(false, exists(work .. "/srch/made"), "remote cwd: create makes no local file")
+cx.active.current.cwd, ya.input = real_cwd2, real_input2
 
 -- 15) a trash undo blocked by one path moves nothing, so a retry restores the copy trashed in that
 -- action, not an older trashed copy of the same path (which would then block every retry)
@@ -532,7 +551,7 @@ local entry = { kind = "trash", paths = { work .. "/tr/n.txt" }, at = "2026-12-0
 H.redo_entry(entry)
 check(true, entry.at > "2026-12-08T10:00:00", "trash redo: entry time moves to the new trash")
 fresh_state({}, {})
-subs.trash({ urls = { work .. "/tr/x" } })
+subs.trash({ urls = { Url(work .. "/tr/x") } })
 local recorded = H.load_state()[1]
 check(true, recorded ~= nil and recorded.at == os.date("%Y-%m-%dT%H:%M:%S"), "a recorded trash keeps its time")
 

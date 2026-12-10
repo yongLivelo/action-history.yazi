@@ -298,9 +298,12 @@ local release = ya.sync(function(state)
 end)
 
 -- a Url's file path: in search results tostring gives "search://kw:1:1//dir/f", which mv and the trash
--- can't use (a plain string has no .path)
+-- can't use. nil for a remote Url (sftp://...): its path would name an unrelated file on the local disk
 local function path_of(u)
-	return tostring(u.path or u)
+	local spec = u.spec or u
+	if spec.is_regular or spec.is_search then
+		return tostring(u.path)
+	end
 end
 
 local get_cwd = ya.sync(function()
@@ -904,10 +907,11 @@ function M:setup()
 	ps.sub("rename", function(body)
 		local from = body and (body.from or body.old)
 		local to = body and (body.to or body.new)
+		from, to = from and path_of(from), to and path_of(to)
 		if from and to then
 			push_undo(self, {
 				kind = "rename",
-				items = { { from = path_of(from), to = path_of(to) } },
+				items = { { from = from, to = to } },
 			})
 		end
 	end)
@@ -917,12 +921,17 @@ function M:setup()
 		if items and #items > 0 then
 			local list = {}
 			for _, it in ipairs(items) do
-				table.insert(list, { from = path_of(it.from), to = path_of(it.to) })
+				local from, to = path_of(it.from), path_of(it.to)
+				if from and to then
+					table.insert(list, { from = from, to = to })
+				end
 			end
 			table.sort(list, function(a, b)
 				return a.from < b.from
 			end)
-			push_undo(self, { kind = "move", items = list })
+			if #list > 0 then
+				push_undo(self, { kind = "move", items = list })
+			end
 		end
 	end)
 
@@ -931,9 +940,11 @@ function M:setup()
 		if items and #items > 0 then
 			local paths = {}
 			for _, it in ipairs(items) do
-				table.insert(paths, path_of(it.to))
+				paths[#paths + 1] = path_of(it.to) -- nil (remote) adds nothing
 			end
-			push_undo(self, { kind = "paste", paths = paths })
+			if #paths > 0 then
+				push_undo(self, { kind = "paste", paths = paths })
+			end
 		end
 	end)
 
@@ -942,9 +953,11 @@ function M:setup()
 		if urls and #urls > 0 then
 			local paths = {}
 			for _, u in ipairs(urls) do
-				table.insert(paths, path_of(u))
+				paths[#paths + 1] = path_of(u) -- nil (remote) adds nothing
 			end
-			push_undo(self, { kind = "trash", paths = paths, at = now_stamp() })
+			if #paths > 0 then
+				push_undo(self, { kind = "trash", paths = paths, at = now_stamp() })
+			end
 		end
 	end)
 
@@ -953,17 +966,22 @@ function M:setup()
 		if urls and #urls > 0 then
 			local paths = {}
 			for _, u in ipairs(urls) do
-				table.insert(paths, path_of(u))
+				paths[#paths + 1] = path_of(u) -- nil (remote) adds nothing
 			end
-			push_undo(self, { kind = "delete", paths = paths })
+			if #paths > 0 then
+				push_undo(self, { kind = "delete", paths = paths })
+			end
 		end
 	end)
 
 	-- the body is an Iterator (userdata, not a table) of from -> to Urls: only pairs() reads it
 	ps.sub("bulk-rename", function(body)
 		local list = {}
-		for from, to in pairs(body) do
-			table.insert(list, { from = path_of(from), to = path_of(to) })
+		for f, t in pairs(body) do
+			local from, to = path_of(f), path_of(t)
+			if from and to then
+				table.insert(list, { from = from, to = to })
+			end
 		end
 		-- deterministic order: handle chains/swaps predictably and idempotently
 		table.sort(list, function(a, b)
@@ -985,7 +1003,12 @@ function M:create()
 	end
 	value = tostring(value)
 
-	local cwd = Url(get_cwd())
+	local cwd = get_cwd()
+	if not cwd then
+		-- Url(path) of a remote folder would name the same path on the local disk
+		return notify("error", "Can't create here: not a local folder")
+	end
+	cwd = Url(cwd)
 	local is_dir = value:sub(-1) == "/"
 	local clean = value:gsub("/+$", "")
 	if clean == "" then
