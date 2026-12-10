@@ -587,14 +587,15 @@ local function read_trash_info(path)
 	return nil
 end
 
--- DeletionDate format (local time), so dates compare as strings
-local function now_stamp()
-	return os.date("%Y-%m-%dT%H:%M:%S")
+-- DeletionDate format (local time), so dates compare as strings; ago: seconds back from now
+local function now_stamp(ago)
+	return os.date("%Y-%m-%dT%H:%M:%S", os.time() - (ago or 0))
 end
 
 -- before: a trash entry's time, picks the copy from that trash. Without it, a copy of the same path
 -- trashed earlier or later (a new file of that name, trashed by undoing its create) could come back.
--- shortcut: second resolution, so a new copy trashed in the same second as the original may still win
+-- shortcut: second resolution, and a yazi trash's time is set 3 s back (see the "trash" event), so a copy
+-- of the same path trashed that close before it may win instead; fine unless one path is trashed twice in seconds
 local function restore_paths_from_trash(paths, before)
 	-- wanted: trashed path -> the path to restore. The trash records the real path, so a file trashed
 	-- in a folder reached through a symlink is listed under the symlink's target.
@@ -643,9 +644,9 @@ local function restore_paths_from_trash(paths, before)
 			end
 		end
 	end
-	-- `before` is taken just before the trash is written (yazi sends the event first), so that trash's
-	-- copy is the oldest one at or after it; copies trashed later come after it. Without `before`,
-	-- the newest copy.
+	-- `before` is at or before the time that trash was written (for a yazi trash, the event's time
+	-- moved back; see the "trash" event), so that trash's copy is the oldest one at or after it;
+	-- copies trashed later come after it. Without `before`, the newest copy.
 	table.sort(matches, function(a, b)
 		if before then
 			return a.date < b.date
@@ -969,7 +970,9 @@ function M:setup()
 				paths[#paths + 1] = path_of(u) -- nil (remote) adds nothing
 			end
 			if #paths > 0 then
-				push_undo(self, { kind = "trash", paths = paths, at = now_stamp() })
+				-- yazi sends this after the trash is written, batched up to 0.5 s later: the copies' time is
+				-- often a second before now, and undo skips copies older than `at`
+				push_undo(self, { kind = "trash", paths = paths, at = now_stamp(3) })
 			end
 		end
 	end)

@@ -555,10 +555,13 @@ os.execute("rm -f " .. work .. "/tr/n.txt.*")
 local entry = { kind = "trash", paths = { work .. "/tr/n.txt" }, at = "2026-12-08T10:00:00" }
 H.redo_entry(entry)
 check(true, entry.at > "2026-12-08T10:00:00", "trash redo: entry time moves to the new trash")
+-- yazi sends the trash event after the trash is written (batched, up to 0.5 s later), so the copy's
+-- time is often a second before the event: undo must still bring it back, not drop the entry
 fresh_state({}, {})
+trashed("x", work .. "/tr/x", os.date("%Y-%m-%dT%H:%M:%S", os.time() - 1), "X")
 subs.trash({ urls = { Url(work .. "/tr/x") } })
-local recorded = H.load_state()[1]
-check(true, recorded ~= nil and recorded.at == os.date("%Y-%m-%dT%H:%M:%S"), "a recorded trash keeps its time")
+M:undo()
+check("X", readf(work .. "/tr/x"), "a trash written a second before its event is undone")
 
 -- a name with a newline is found in the trash too (a line-based listing would split it and drop the entry)
 trashed("two\nlines", work .. "/tr/two%0Alines", "2026-12-08T10:00:00", "NL") -- Path= is %-encoded
