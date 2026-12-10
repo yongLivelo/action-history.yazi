@@ -349,6 +349,20 @@ ok = H.redo_entry({ kind = "paste", paths = { odest }, replaced = { { path = ode
 check(true, ok, "drive trash: overwrite redo works where gio refuses")
 check("NEW", readf(odest), "drive trash: overwrite redo brings the copy back")
 check(nil, readf(obak), "drive trash: overwrite redo leaves no renamed original")
+-- a folder reached through a symlink: the drive is the target's, so stat follows the link (-L)
+local stat_args, cmd0 = nil, _G.Command
+_G.Command = function(prog)
+  local c = cmd0(prog)
+  if prog == "stat" then
+    local arg0 = c.arg
+    c.arg = function(self, a) stat_args = table.concat(a, " ") return arg0(self, a) end
+  end
+  return c
+end
+writef(drive .. "/viastat.txt", "S")
+H.undo_entry({ kind = "create", paths = { drive .. "/viastat.txt" } })
+_G.Command = cmd0
+check(true, (stat_args or ""):find("-L", 1, true) ~= nil, "drive trash: the drive of a symlinked folder is its target's")
 fake.stat, gio_refuses = nil, false
 
 -- a short write (full disk) keeps the history file as it was

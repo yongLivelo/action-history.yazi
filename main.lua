@@ -501,13 +501,14 @@ local function user_id()
 	return uid
 end
 
--- the top of the drive a path is on (from its nearest folder that still exists)
+-- the top of the drive a path is on (from its nearest folder that still exists; -L: a folder reached
+-- through a symlink is on its target's drive, where the restore looks for it)
 local function mount_top(path)
 	local dir = path:match("^(.*)/[^/]*$")
 	while dir and dir ~= "" and not path_exists(dir) do
 		dir = dir:match("^(.*)/[^/]*$")
 	end
-	local ok, top = run_cmd("stat", { "-c", "%m", "--", (dir and dir ~= "") and dir or "/" })
+	local ok, top = run_cmd("stat", { "-L", "-c", "%m", "--", (dir and dir ~= "") and dir or "/" })
 	return ok and top or nil
 end
 
