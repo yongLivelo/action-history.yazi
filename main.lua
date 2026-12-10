@@ -1056,6 +1056,11 @@ function M:entry(job)
 	elseif action == "create" then
 		return self:create()
 	elseif action == "record" then
+		-- only kinds made of paths: a "rename" (made of items) would error on u, losing the entry
+		local kind = job.args.kind or "create"
+		if kind ~= "create" and kind ~= "paste" and kind ~= "trash" and kind ~= "delete" then
+			return notify("error", "Can't record history kind: " .. tostring(kind))
+		end
 		local raw = job.args and job.args.paths or ""
 		local paths = {}
 		for line in raw:gmatch("[^\n]+") do
@@ -1072,7 +1077,7 @@ function M:entry(job)
 		end
 		if #paths > 0 then
 			push_undo_sync({
-				kind = (job.args and job.args.kind) or "create",
+				kind = kind,
 				paths = paths,
 				replaced = #replaced > 0 and replaced or nil,
 			}, true)

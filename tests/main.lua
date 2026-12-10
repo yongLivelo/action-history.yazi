@@ -282,6 +282,12 @@ check("one two three", table.concat(recorded, " "), "two windows: every entry ke
 -- a window remembers the text it wrote, so its next change parses nothing (the slow part)
 check(readf(H.state_file()), window_a._raw, "a window's own save needs no re-parse")
 
+-- a record of a kind that takes no paths (rename) is refused, not stored to error and vanish on u
+fresh_state({}, {})
+M:entry({ args = { action = "record", kind = "rename", paths = work .. "/x" } })
+check(0, #H.load_state(), "record: a rename kind is not stored")
+check(true, (notes[1] or ""):find("rename", 1, true) ~= nil, "record: says the kind is refused")
+
 -- 11) a paste that overwrote a file: undo trashes the copy and puts the original back, redo swaps
 -- them again (the record comes as sys-clipboard sends it)
 os.execute("rm -rf " .. work .. "/ow && mkdir -p " .. work .. "/ow")
