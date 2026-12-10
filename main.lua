@@ -693,7 +693,9 @@ local function restore_paths_from_trash(paths, before)
 			missing = missing + 1
 		end
 	end
-	if missing == #paths then
+	-- nothing came back and every path holds a file: those are new files (a retry after a failed
+	-- move always has that path left to restore), so a redo must not trash them
+	if missing == #paths or restored == 0 then
 		return false, "No matching trashed item found for: " .. paths[1]
 	end
 	return true, restored, missing
@@ -765,7 +767,11 @@ end
 local function put_back_replaced(replaced)
 	for _, r in ipairs(replaced or {}) do
 		if not path_exists(r.path) then
-			local ok, err = restore_paths_from_trash({ r.backup })
+			-- a retry after the move back failed: the backup is out of the trash already
+			local ok, err = true, nil
+			if not path_exists(r.backup) then
+				ok, err = restore_paths_from_trash({ r.backup })
+			end
 			if ok then
 				ok, err = move_path(r.backup, r.path)
 			end

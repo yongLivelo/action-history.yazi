@@ -563,6 +563,22 @@ local pok, pmsg = H.undo_entry({ kind = "paste", paths = { work .. "/tr/p1.txt",
 check(true, pok, "paste undo with a copy gone: succeeds")
 check("Undid paste (trashed 1 item, 1 gone since)", pmsg, "paste undo with a copy gone: count")
 
+-- 16g) nothing came back (the trashed copy was emptied, a new file holds the name): undo fails as
+-- gone, so it is dropped instead of a redo that would trash that new file
+os.execute("rm -rf " .. work .. "/tr " .. tinfo .. " " .. tfiles .. " && mkdir -p " .. work .. "/tr " .. tinfo .. " " .. tfiles)
+writef(work .. "/tr/fresh.txt", "FRESH")
+fresh_state({ { kind = "trash", paths = { work .. "/tr/fresh.txt" }, at = "2026-12-08T10:00:00" } })
+M:undo()
+check(true, (notes[1] or ""):find("dropped from history", 1, true) ~= nil, "nothing restored: dropped")
+M:redo()
+check("FRESH", readf(work .. "/tr/fresh.txt"), "nothing restored: redo leaves the new file alone")
+-- a retry after the original came out of the trash but its move back failed: it is moved back now
+os.execute("rm -f " .. work .. "/tr/ow.txt")
+writef(work .. "/tr/ow.txt.yazi-overwrite-bak", "ORIG")
+ok = H.undo_entry({ kind = "paste", paths = { work .. "/tr/ow.txt" }, replaced = { { path = work .. "/tr/ow.txt", backup = work .. "/tr/ow.txt.yazi-overwrite-bak" } } })
+check(true, ok, "overwrite undo retry: works")
+check("ORIG", readf(work .. "/tr/ow.txt"), "overwrite undo retry: original back in place")
+
 -- 16d) a file trashed in a folder reached through a symlink: the trash records the real path
 os.execute("mkdir -p " .. work .. "/realdir && ln -s " .. work .. "/realdir " .. work .. "/linkdir")
 local realdir = io.popen("realpath " .. work .. "/realdir"):read("*l")
