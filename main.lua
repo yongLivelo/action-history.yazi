@@ -975,6 +975,12 @@ function M:create()
 	end
 
 	if not ok then
+		-- remove the folders made for it, deepest first; "dir" removes only an empty one
+		local d = is_dir and tostring(target) or tostring(target):match("^(.+)/[^/]+$")
+		while d and #d >= #top do
+			fs.remove("dir", Url(d))
+			d = d:match("^(.+)/[^/]+$")
+		end
 		return notify("error", "Create failed: " .. tostring(err))
 	end
 

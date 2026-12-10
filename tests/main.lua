@@ -68,8 +68,8 @@ _G.fs = {
   end,
   remove = function(kind, url)
     local p = tostring(url.path or url)
-    local flag = (kind == "dir_all") and "-rf" or "-f"
-    local ok = os.execute("rm " .. flag .. " " .. string.format('%q', p))
+    local cmd = kind == "dir" and "rmdir " or kind == "dir_all" and "rm -rf " or "rm -f "
+    local ok = os.execute(cmd .. string.format('%q', p) .. " 2>/dev/null")
     return ok == true or ok == 0
   end,
 }
@@ -400,6 +400,13 @@ M:undo()
 check(false, exists(work .. "/nest/new"), "nested create: undo trashes the folders it made")
 M:redo()
 check(true, exists(work .. "/nest/new/sub/f.txt"), "nested create: redo brings them back")
+-- the file can't be written: the folders made for it are removed again
+local real_write = fs.write
+fs.write = function() return false, "denied" end
+ya.input = function() return "fail/sub/f.txt", 1 end
+M:create()
+fs.write = real_write
+check(false, exists(work .. "/nest/fail"), "failed create: no empty folders left")
 _G.Url, ya.input, cx.active.current.cwd = real_url, real_input, real_cwd
 
 -- 14) an entry whose files are gone (created file deleted since) is dropped, not put back on top,
