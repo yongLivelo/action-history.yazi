@@ -285,12 +285,12 @@ end)
 
 -- each key press runs in its own task: a second u/U while one still runs would take the next entry
 -- and see files half-moved, so it waits its turn instead (per window; windows rarely undo at once)
-local claim = ya.sync(function(state)
+-- returns the action still running, or nil once this one holds the claim
+local claim = ya.sync(function(state, action)
 	if state._busy then
-		return false
+		return state._busy
 	end
-	state._busy = true
-	return true
+	state._busy = action
 end)
 
 local release = ya.sync(function(state)
@@ -1129,8 +1129,9 @@ end
 function M:entry(job)
 	local action = job.args and job.args.action
 	if action == "undo" or action == "redo" then
-		if not claim() then
-			return notify("warn", "Still busy with the last " .. action)
+		local busy = claim(action)
+		if busy then
+			return notify("warn", "Still busy with the last " .. busy)
 		end
 		local ok, err = pcall(self[action], self)
 		release()

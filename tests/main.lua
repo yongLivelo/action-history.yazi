@@ -656,6 +656,19 @@ M:entry({ args = { action = "undo" } })
 _G.Command = real_command
 check("trash-undo", table.concat(calls, " "), "busy: the second u runs nothing")
 check("Still busy with the last undo", notes[1], "busy: the second u says so")
+notes, nested = {}, false
+_G.Command = function(prog)
+  local c = real_command(prog)
+  if prog == "trash-undo" and not nested then -- U pressed while the undo runs
+    nested = true
+    M:entry({ args = { action = "redo" } })
+  end
+  return c
+end
+fresh_state({}, {})
+M:entry({ args = { action = "undo" } })
+_G.Command = real_command
+check("Still busy with the last undo", notes[1], "busy: U during an undo names the undo")
 calls = {}
 M:entry({ args = { action = "undo" } })
 check("trash-undo", table.concat(calls, " "), "busy: freed once the first undo ends")
