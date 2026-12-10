@@ -572,6 +572,12 @@ M:undo()
 check(true, (notes[1] or ""):find("dropped from history", 1, true) ~= nil, "nothing restored: dropped")
 M:redo()
 check("FRESH", readf(work .. "/tr/fresh.txt"), "nothing restored: redo leaves the new file alone")
+-- 16h) redo of an overwriting paste whose copy is gone from the trash: the original stays in place
+writef(work .. "/tr/ow.txt", "ORIG")
+ok = H.redo_entry({ kind = "paste", paths = { work .. "/tr/ow.txt" }, replaced = { { path = work .. "/tr/ow.txt", backup = work .. "/tr/ow.txt.yazi-overwrite-bak" } } })
+check(false, ok, "overwrite redo with the copy gone: fails")
+check("ORIG", readf(work .. "/tr/ow.txt"), "overwrite redo with the copy gone: original kept in place")
+
 -- a retry after the original came out of the trash but its move back failed: it is moved back now
 os.execute("rm -f " .. work .. "/tr/ow.txt")
 writef(work .. "/tr/ow.txt.yazi-overwrite-bak", "ORIG")

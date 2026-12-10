@@ -861,6 +861,10 @@ local function redo_entry(entry)
 		local ok, restored, missing = trash_replaced(entry.replaced)
 		if ok then
 			ok, restored, missing = restore_paths_from_trash(entry.paths, entry.at)
+			-- the copies can't come back: put the originals back too, or they stay in the trash
+			if not ok then
+				put_back_replaced(entry.replaced)
+			end
 		end
 		if ok then
 			return true,
