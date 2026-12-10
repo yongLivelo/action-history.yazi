@@ -342,6 +342,8 @@ local function plan_moves(items, from_key, to_key)
 	-- skip items already in the wanted state (idempotent retry after a partial failure)
 	local pending = {}
 	local seen = {}
+	-- items whose file is gone since (deleted, renamed again): skipped, so they don't block the others
+	local unique, missing, first_missing = 0, 0, nil
 	-- p is the target of an item already moved: a swap cut off after that move left p's own file at
 	-- its temp name, so phase 1 of the item moving p is done
 	local function moved_in(p)
@@ -367,6 +369,7 @@ local function plan_moves(items, from_key, to_key)
 		local key = from .. "\0" .. to
 		if not seen[key] then
 			seen[key] = true
+			unique = unique + 1
 			local tmp = tmp_name(from)
 			local from_exists = path_exists(from)
 			local to_exists = path_exists(to)
@@ -392,9 +395,13 @@ local function plan_moves(items, from_key, to_key)
 				-- phase 1 done, phase 2 pending
 				pending[#pending + 1] = { from = from, to = to, tmp = tmp, phase1_done = true }
 			else
-				return nil, "Source missing: " .. from
+				missing = missing + 1
+				first_missing = first_missing or from
 			end
 		end
+	end
+	if unique > 0 and missing == unique then
+		return nil, "Source missing: " .. first_missing
 	end
 
 	-- block real collisions before moving anything
@@ -453,13 +460,13 @@ local function plan_moves(items, from_key, to_key)
 			end
 		end
 	end
-	return plan, nil
+	return plan, nil, missing
 end
 
 local GONE = "Target file(s) no longer exist"
 
 local function apply_moves(items, from_key, to_key)
-	local plan, err = plan_moves(items, from_key, to_key)
+	local plan, err, missing = plan_moves(items, from_key, to_key)
 	if not plan then
 		return false, err
 	end
@@ -478,7 +485,7 @@ local function apply_moves(items, from_key, to_key)
 			moved = moved + 1
 		end
 	end
-	return true, moved
+	return true, moved, missing
 end
 
 -- an error no retry can fix (the entry's files are gone): such an entry is dropped, not put back on
@@ -696,6 +703,10 @@ local function gone_note(missing)
 	return (missing or 0) > 0 and (", %d no longer in the trash"):format(missing) or ""
 end
 
+local function gone_since(missing)
+	return (missing or 0) > 0 and (", %d gone since"):format(missing) or ""
+end
+
 local function trash_paths(paths)
 	local existing = {}
 	for _, p in ipairs(paths) do
@@ -791,11 +802,11 @@ local function undo_entry(entry)
 		for i = #entry.items, 1, -1 do
 			items[#items + 1] = entry.items[i]
 		end
-		local ok, moved = apply_moves(items, "to", "from")
+		local ok, moved, missing = apply_moves(items, "to", "from")
 		if not ok then
 			return false, moved
 		end
-		return true, string.format("Undid %s (%d item%s)", entry.kind, moved, moved == 1 and "" or "s")
+		return true, string.format("Undid %s (%d item%s%s)", entry.kind, moved, moved == 1 and "" or "s", gone_since(missing))
 	elseif entry.kind == "create" or entry.kind == "paste" then
 		local at = now_stamp()
 		local ok, err = trash_paths(entry.paths)
@@ -833,11 +844,11 @@ end
 
 local function redo_entry(entry)
 	if entry.kind == "rename" or entry.kind == "move" then
-		local ok, moved = apply_moves(entry.items, "from", "to")
+		local ok, moved, missing = apply_moves(entry.items, "from", "to")
 		if not ok then
 			return false, moved
 		end
-		return true, string.format("Redid %s (%d item%s)", entry.kind, moved, moved == 1 and "" or "s")
+		return true, string.format("Redid %s (%d item%s%s)", entry.kind, moved, moved == 1 and "" or "s", gone_since(missing))
 	elseif entry.kind == "create" or entry.kind == "paste" then
 		local ok, restored, missing = trash_replaced(entry.replaced)
 		if ok then

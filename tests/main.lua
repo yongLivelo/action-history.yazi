@@ -185,6 +185,14 @@ check("TWO", readf(work.."/idem/dst2"), "idempotent dst2 moved")
 ok, moved = H.apply_moves({{from=work.."/idem/nope", to=work.."/idem/nope2"}}, "from", "to")
 check(false, ok, "missing source fails")
 
+-- 4b) a bulk rename with one file gone since: the others are still undone, not dropped with it
+os.execute("rm -rf " .. work .. "/part && mkdir -p " .. work .. "/part")
+writef(work.."/part/new1", "ONE")
+ok, moved = H.undo_entry({ kind = "rename", items = {{from=work.."/part/old1", to=work.."/part/new1"}, {from=work.."/part/old2", to=work.."/part/new2"}} })
+check(true, ok, "partial rename undo: works")
+check("Undid rename (1 item, 1 gone since)", moved, "partial rename undo: says one is gone")
+check("ONE", readf(work.."/part/old1"), "partial rename undo: the file left is back")
+
 -- 5) duplicate destination in batch is blocked
 os.execute("rm -rf " .. work .. "/dup && mkdir -p " .. work .. "/dup")
 writef(work.."/dup/a", "A")
