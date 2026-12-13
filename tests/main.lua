@@ -12,6 +12,14 @@ end
 local root = os.getenv("TMPDIR") or "/tmp"
 local work = root .. "/yazi-ah-test." .. tostring(math.random(100000,999999))
 os.execute("rm -rf " .. work .. " && mkdir -p " .. work)
+-- every command runs with an mv like coreutils before 9.5, which
+-- rejects --update=none-fail
+os.execute("mkdir -p " .. work .. "/bin")
+local real_mv = io.popen("command -v mv"):read("*l")
+local mvf = io.open(work .. "/bin/mv", "w")
+mvf:write('#!/bin/sh\nfor a; do case $a in --update=*) echo "mv: invalid argument $a" >&2; exit 1;; esac; done\nexec ' .. real_mv .. ' "$@"\n')
+mvf:close()
+os.execute("chmod +x " .. work .. "/bin/mv")
 
 -- never touch the real trash or history: state and trash live under work, and the trash commands
 -- are fakes that only record that they ran
@@ -36,9 +44,6 @@ _G.ya = {
   sync = function(fn) return function(...) return fn(_G.plugin_state, ...) end end,
   notify = function(n) table.insert(notes, n.content) end,
   input = function() return nil, 0 end,
-  emit = function() end,
-  dbg = function() end,
-  err = function() end,
 }
 local function exists(p)
   local f = io.open(p, "r")
@@ -108,7 +113,7 @@ _G.Command = function(prog)
     end
     -- real shell quoting: %q would let the shell expand $ and ` in arguments (like a script for sh -c)
     local function sq(v) return "'" .. tostring(v):gsub("'", "'\\''") .. "'" end
-    local cmd = sq(self._prog)
+    local cmd = "PATH=" .. sq(work .. "/bin") .. ':"$PATH" ' .. sq(self._prog)
     for _,a in ipairs(self._args) do cmd = cmd .. ' ' .. sq(a) end
     local f = io.popen(cmd .. ' 2>&1; echo "::__EXIT::$?::"', 'r')
     local out = f:read('*a') or ''
@@ -162,6 +167,34 @@ check("A", readf(work.."/swap/b.txt"), "swap cut off in phase 1: b has A")
 writef(work.."/swap/x", "X")
 ok, moved = H.apply_moves({{from=work.."/swap/x", to=work.."/swap/y.ahswap"}}, "from", "to")
 check(1, moved, "target named .ahswap: counted")
+
+-- 1d) a file that appears at the target after the checks (another program, a race) is never
+-- replaced: the move fails and both files stay
+writef(work.."/swap/late", "MOVED")
+writef(work.."/swap/there", "THERE")
+local real_cha = fs.cha
+fs.cha = function(url) if tostring(url.path or url) == work.."/swap/there" then return nil end return real_cha(url) end
+ok, moved = H.apply_moves({{from=work.."/swap/late", to=work.."/swap/there"}}, "from", "to")
+fs.cha = real_cha
+check("Target already exists: " .. work.."/swap/there", moved, "target appeared: move refused")
+check("THERE", readf(work.."/swap/there"), "target appeared: its file kept")
+check("MOVED", readf(work.."/swap/late"), "target appeared: source kept")
+
+-- 1e) a case-only rename on a drive that ignores case (vfat): the old name finds the file itself, which
+-- is not in the way; undo goes through the temp name instead of failing on top of the history for good
+os.execute("rm -rf " .. work .. "/case && mkdir -p " .. work .. "/case")
+writef(work.."/case/A.txt", "A")
+fs.cha = function(url)
+  local p = tostring(url.path or url)
+  if p == work.."/case/a.txt" and not exists(p) then p = work.."/case/A.txt" end
+  return real_cha(Url(p))
+end
+fake.stat = "2049:7\n2049:7" -- both names: one device and inode
+ok, moved = H.undo_entry({ kind = "rename", items = {{from=work.."/case/a.txt", to=work.."/case/A.txt"}} })
+fs.cha, fake.stat = real_cha, nil
+check(true, ok, "case-only rename undo: works")
+check("A", readf(work.."/case/a.txt"), "case-only rename undo: old name back")
+check(false, exists(work.."/case/A.txt.ahswap"), "case-only rename undo: no temp left")
 
 -- 2) chain a->b->c
 os.execute("rm -rf " .. work .. "/chain && mkdir -p " .. work .. "/chain")
@@ -305,6 +338,10 @@ fresh_state({}, {})
 M:entry({ args = { action = "record", kind = "rename", paths = work .. "/x" } })
 check(0, #H.load_state(), "record: a rename kind is not stored")
 check(true, (notes[1] or ""):find("rename", 1, true) ~= nil, "record: says the kind is refused")
+-- a name with a line break comes in pieces: the record is refused, so undo never trashes what a piece names
+fresh_state({}, {})
+M:entry({ args = { action = "record", kind = "paste", paths = work .. "/two\nlines" } })
+check(0, #H.load_state(), "record: a name with a line break is not stored")
 
 -- 11) a paste that overwrote a file: undo trashes the copy and puts the original back, redo swaps
 -- them again (the record comes as sys-clipboard sends it)
@@ -324,6 +361,27 @@ check(nil, readf(bak), "overwrite redo: original in the trash again, not beside 
 M:undo()
 check("OLD", readf(dest), "overwrite undo again: original back")
 
+-- an overwriting paste of two files: one trash read to put both originals back, one gio to trash them again
+local function runs(prog, fn)
+  local n, cmd0 = 0, _G.Command
+  _G.Command = function(p) if p == prog then n = n + 1 end return cmd0(p) end
+  fn()
+  _G.Command = cmd0
+  return n
+end
+local d1, d2 = work .. "/ow/y1", work .. "/ow/y2"
+for _, d in ipairs({ d1, d2 }) do
+  writef(d .. ".yazi-overwrite-bak", "OLD")
+  Command("gio"):arg({ "trash", "--", d .. ".yazi-overwrite-bak" }):output()
+  writef(d, "NEW")
+end
+local two = { kind = "paste", paths = { d1, d2 }, replaced = {
+  { path = d1, backup = d1 .. ".yazi-overwrite-bak" }, { path = d2, backup = d2 .. ".yazi-overwrite-bak" } } }
+check(1, runs("realpath", function() H.undo_entry(two) end), "overwrite undo of two: one trash read")
+check("OLD", readf(d2), "overwrite undo of two: originals back")
+check(1, runs("gio", function() H.redo_entry(two) end), "overwrite redo of two: one gio")
+check("NEW", readf(d2), "overwrite redo of two: copies back")
+
 -- 12) a drive gio won't trash on (/tmp): undo trashes into the drive's own .Trash-<uid>, as yazi's `d`
 -- does there, and restores from it; a failure there must not block the older entries
 local drive = work .. "/drive"
@@ -338,6 +396,16 @@ check(nil, readf(drive .. "/made.txt"), "drive trash: file moved out")
 check("M", readf(drive .. "/.Trash-" .. uidv .. "/files/made.txt"), "drive trash: file in the drive's trash")
 ok = H.redo_entry({ kind = "create", paths = { drive .. "/made.txt" } })
 check("M", readf(drive .. "/made.txt"), "drive trash: redo restores it from there")
+-- the name is taken in that trash (a copy, and a file whose info is gone): it goes in as name.3
+writef(drive .. "/made.txt", "M3")
+writef(drive .. "/.Trash-" .. uidv .. "/files/made.txt", "M1")
+writef(drive .. "/.Trash-" .. uidv .. "/info/made.txt.trashinfo", "[Trash Info]\nPath=" .. drive .. "/made.txt\nDeletionDate=2026-01-01T00:00:00\n")
+writef(drive .. "/.Trash-" .. uidv .. "/files/made.txt.2", "M2")
+ok = H.undo_entry({ kind = "create", paths = { drive .. "/made.txt" } })
+check(true, ok, "drive trash: a taken name works")
+check("M3", readf(drive .. "/.Trash-" .. uidv .. "/files/made.txt.3"), "drive trash: a taken name goes to name.3")
+check("M2", readf(drive .. "/.Trash-" .. uidv .. "/files/made.txt.2"), "drive trash: the file without info is kept")
+os.execute("rm -f " .. drive .. "/.Trash-" .. uidv .. "/*/made.txt*")
 -- a file yazi's own `d` trashed on that drive (absolute Path, as yazi writes it)
 os.execute("mkdir -p " .. drive .. "/.Trash-" .. uidv .. "/files " .. drive .. "/.Trash-" .. uidv .. "/info")
 writef(drive .. "/.Trash-" .. uidv .. "/files/del.txt", "D")
