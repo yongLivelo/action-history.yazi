@@ -17,7 +17,7 @@ os.execute("rm -rf " .. work .. " && mkdir -p " .. work)
 os.execute("mkdir -p " .. work .. "/bin")
 local real_mv = io.popen("command -v mv"):read("*l")
 local mvf = io.open(work .. "/bin/mv", "w")
-mvf:write('#!/bin/sh\nfor a; do case $a in --update=*) echo "mv: invalid argument $a" >&2; exit 1;; esac; done\nexec ' .. real_mv .. ' "$@"\n')
+mvf:write('#!/bin/sh\nfor a; do case $a in --update=*) echo "mv: invalid argument $a" >&2; exit 1;; esac; done\n[ -e ' .. work .. '/slow ] && sleep 1\nexec ' .. real_mv .. ' "$@"\n')
 mvf:close()
 os.execute("chmod +x " .. work .. "/bin/mv")
 
@@ -804,7 +804,7 @@ local halves = { kind = "rename", items = {
 fresh_state({ halves })
 local quit_cmd, mvs = _G.Command, 0
 _G.Command = function(p)
-  if p == "mv" then mvs = mvs + 1 end
+  if p == "setsid" then mvs = mvs + 1 end
   if mvs == 2 then error("quit") end
   return quit_cmd(p)
 end
@@ -844,7 +844,7 @@ fresh_state({ ow })
 for _, step in ipairs({ { M.undo, "OLD", "overwrite undo" }, { M.redo, "NEW", "overwrite redo" } }) do
   mvs = 0
   _G.Command = function(p)
-    if p == "mv" then mvs = mvs + 1 end
+    if p == "setsid" then mvs = mvs + 1 end
     if mvs == 4 then error("quit") end
     return quit_cmd(p)
   end
@@ -853,6 +853,28 @@ for _, step in ipairs({ { M.undo, "OLD", "overwrite undo" }, { M.redo, "NEW", "o
   step[1](M)
   for i = 1, 2 do check(step[2], readf(ow.paths[i]), step[3] .. " cut off: the retry finishes file " .. i) end
 end
+
+-- 21) the terminal closes during a slow move: yazi's child and process group are killed, mv must still finish
+writef(work .. "/late/big", "BIG")
+writef(work .. "/slow", "")
+_G.Command = function(p)
+  return quit_cmd("timeout"):arg({ "-s", "KILL", "0.3", p })
+end
+H.undo_entry({ kind = "move", items = { { from = work .. "/late/small", to = work .. "/late/big" } } })
+_G.Command = quit_cmd
+os.remove(work .. "/slow")
+check("BIG", readf(work .. "/late/small"), "terminal closed mid-move: the move still finishes")
+
+-- 22) a file trashed a second before its folder, in one event: the folder comes back first, or the file's
+-- restore makes a new folder in its place
+trashed("foo.txt", work .. "/tr/foo/foo.txt", "2026-12-08T10:00:00", "FILE")
+trashed("foo", work .. "/tr/foo", "2026-12-08T10:00:01")
+os.execute("rm -f " .. tfiles .. "/foo && mkdir " .. tfiles .. "/foo")
+writef(tfiles .. "/foo/rest", "REST")
+ok, moved = H.undo_entry({ kind = "trash", at = "2026-12-08T10:00:00", paths = { work .. "/tr/foo/foo.txt", work .. "/tr/foo" } })
+check(true, ok, "file, then its folder trashed: undo works")
+check("FILE", readf(work .. "/tr/foo/foo.txt"), "file, then its folder trashed: file back")
+check("REST", readf(work .. "/tr/foo/rest"), "file, then its folder trashed: the folder's own files back")
 
 os.execute("rm -rf " .. work)
 if fails == 0 then print("ok: yazi action-history") else os.exit(1) end

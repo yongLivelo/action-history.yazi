@@ -346,7 +346,9 @@ local function move_path(from, to)
 	end
 	-- -T: never into a folder that appeared at `to`; -n: never over a file that did. Not
 	-- --update=none-fail, which needs coreutils 9.5; -n exits 0 or 1 on a skip by version, so check the source
-	local ok, err = run_cmd("mv", { "-n", "-T", "--", from, to })
+	-- setsid -f: mv outlives a yazi whose terminal closes. Killed mid-copy (another drive), it would leave
+	-- a partial file at `to` that blocks every later undo. -w: wait for it and return its exit code
+	local ok, err = run_cmd("setsid", { "-f", "-w", "mv", "-n", "-T", "--", from, to })
 	if ok and path_exists(from) then
 		return false, "Target already exists: " .. to
 	end
@@ -691,6 +693,10 @@ local function restore_paths_from_trash(paths, before)
 		end
 	end
 
+	-- a folder before the files trashed out of it: restoring such a file first would make a new folder in the way
+	table.sort(moves, function(a, b)
+		return #a.orig < #b.orig
+	end)
 	local restored = 0
 	for _, m in ipairs(moves) do
 		local ok_mv, move_err = move_path(m.file, m.orig)
