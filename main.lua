@@ -18,33 +18,27 @@ local function json_escape(s)
 	return s
 end
 
+-- only strings, lists and objects: history entries hold nothing else
 local function json_encode(v)
-	local t = type(v)
-	if t == "string" then
+	if type(v) == "string" then
 		return '"' .. json_escape(v) .. '"'
-	elseif t == "number" or t == "boolean" then
-		return tostring(v)
-	elseif t == "table" then
-		local is_arr = (#v > 0) or next(v) == nil
-		if is_arr then
-			local out = {}
-			for i = 1, #v do
-				out[#out + 1] = json_encode(v[i])
-			end
-			return "[" .. table.concat(out, ",") .. "]"
-		end
-		local out = {}
-		local keys = {}
-		for k in pairs(v) do
-			keys[#keys + 1] = k
-		end
-		table.sort(keys)
-		for _, k in ipairs(keys) do
-			out[#out + 1] = json_encode(tostring(k)) .. ":" .. json_encode(v[k])
-		end
-		return "{" .. table.concat(out, ",") .. "}"
 	end
-	return "null"
+	local out = {}
+	if #v > 0 or next(v) == nil then
+		for i = 1, #v do
+			out[#out + 1] = json_encode(v[i])
+		end
+		return "[" .. table.concat(out, ",") .. "]"
+	end
+	local keys = {}
+	for k in pairs(v) do
+		keys[#keys + 1] = k
+	end
+	table.sort(keys)
+	for _, k in ipairs(keys) do
+		out[#out + 1] = json_encode(k) .. ":" .. json_encode(v[k])
+	end
+	return "{" .. table.concat(out, ",") .. "}"
 end
 
 local function json_decode(s)
@@ -130,23 +124,6 @@ local function json_decode(s)
 				end
 			end
 			return arr
-		elseif c == "t" then
-			i = i + 4
-			return true
-		elseif c == "f" then
-			i = i + 5
-			return false
-		elseif c == "n" then
-			i = i + 4
-			return nil
-		else
-			local j = i
-			while s:sub(j, j):match("[%-%d%.eE%+]") do
-				j = j + 1
-			end
-			local num = tonumber(s:sub(i, j - 1))
-			i = j
-			return num
 		end
 	end
 	local ok, res = pcall(parse)
@@ -177,12 +154,6 @@ local function load_state(raw)
 	end
 	local undo = type(data.undo) == "table" and data.undo or {}
 	local redo = type(data.redo) == "table" and data.redo or {}
-	while #undo > MAX_HISTORY do
-		table.remove(undo, 1)
-	end
-	while #redo > MAX_HISTORY do
-		table.remove(redo, 1)
-	end
 	return undo, redo
 end
 
@@ -237,51 +208,75 @@ local function commit(state)
 	end
 end
 
--- push onto state._undo_stack or state._redo_stack (name), keeping MAX_HISTORY; clear_redo for a new action
-local function push(state, name, entry, clear_redo)
-	ensure_state(state)
-	if clear_redo then
-		state._redo_stack = {}
-	end
-	local stack = state[name] or {}
-	state[name] = stack
+-- add an entry on top of a stack, keeping MAX_HISTORY
+local function add(stack, entry)
 	table.insert(stack, entry)
 	if #stack > MAX_HISTORY then
 		table.remove(stack, 1)
 	end
-	commit(state)
 end
 
-local function pop(state, name)
-	ensure_state(state)
-	local stack = state[name] or {}
-	state[name] = stack
-	if #stack == 0 then
-		return nil
-	end
-	local v = table.remove(stack)
-	commit(state)
-	return v
-end
-
+-- a new action: nothing is left to redo
 local function push_undo(state, entry)
-	push(state, "_undo_stack", entry, true)
+	ensure_state(state)
+	state._redo_stack = {}
+	add(state._undo_stack, entry)
+	commit(state)
 end
 
-local pop_undo = ya.sync(function(state)
-	return pop(state, "_undo_stack")
-end)
-
-local push_undo_sync = ya.sync(function(state, entry, clear_redo)
-	push(state, "_undo_stack", entry, clear_redo)
-end)
-
-local pop_redo = ya.sync(function(state)
-	return pop(state, "_redo_stack")
-end)
+local push_undo_sync = ya.sync(push_undo)
 
 local push_redo_sync = ya.sync(function(state, entry)
-	push(state, "_redo_stack", entry)
+	ensure_state(state)
+	add(state._redo_stack, entry)
+	commit(state)
+end)
+
+-- The newest entry of a stack ("_undo_stack" or "_redo_stack") as JSON text, or nil. It stays in the
+-- history until `finish`, so a quit or crash halfway leaves it there and the next press does the rest.
+-- try_at: the time of the first try, saved now so that retry knows how old the copies already trashed are.
+local start = ya.sync(function(state, name, now)
+	ensure_state(state)
+	local entry = state[name][#state[name]]
+	if entry then
+		entry.try_at = entry.try_at or now
+		commit(state)
+		return json_encode(entry)
+	end
+end)
+
+-- End the work on the entry `start` gave as `text`: it moves to the stack `to`, is updated in place when
+-- `to` is its own stack (a retry), or is dropped without one. Found by its text, not taken from the top:
+-- a new action may have been recorded meanwhile.
+local finish = ya.sync(function(state, name, text, to, entry)
+	ensure_state(state)
+	local stack = state[name]
+	for i = #stack, 1, -1 do
+		if json_encode(stack[i]) == text then
+			if to == name then
+				stack[i] = entry
+			else
+				table.remove(stack, i)
+			end
+			break
+		end
+	end
+	if to and to ~= name then
+		entry.try_at, entry.half = nil, nil
+		add(state[to], entry)
+	end
+	commit(state)
+end)
+
+-- undoing a create or a paste put its files in the trash, where trash-undo would find them
+local undid_new_files = ya.sync(function(state)
+	ensure_state(state)
+	for _, entry in ipairs(state._redo_stack) do
+		if entry.kind == "create" or entry.kind == "paste" then
+			return true
+		end
+	end
+	return false
 end)
 
 -- each key press runs in its own task: a second u/U while one still runs would take the next entry
@@ -834,7 +829,9 @@ local function trash_replaced(replaced)
 	return ok or err == GONE, err
 end
 
-local function undo_entry(entry)
+-- half_done (undo and redo): called between the two halves of an overwriting paste (one side trashed, the other
+-- not back yet) to save entry.half. A retry then skips the first half: it would trash what already came back.
+local function undo_entry(entry, half_done)
 	if entry.kind == "rename" or entry.kind == "move" then
 		local items = {}
 		for i = #entry.items, 1, -1 do
@@ -848,7 +845,10 @@ local function undo_entry(entry)
 	elseif entry.kind == "create" or entry.kind == "paste" then
 		-- a retry keeps the first try's time: copies trashed then are not older than the entry's time
 		local at = entry.try_at or now_stamp()
-		local ok, err = trash_paths(entry.paths)
+		local ok, err = false, GONE
+		if not entry.half then
+			ok, err = trash_paths(entry.paths)
+		end
 		local trashed = ok and err
 		-- a retry after an original failed to come back: the copies are in the trash already
 		if not ok and not (entry.replaced and err == GONE) then
@@ -858,6 +858,9 @@ local function undo_entry(entry)
 		-- as a trash entry's time: redo picks these copies, not a later trash of the same path
 		if ok then
 			entry.at, entry.try_at = at, nil
+			if entry.replaced and half_done then
+				half_done()
+			end
 		end
 		local lost
 		ok, lost = put_back_replaced(entry.replaced)
@@ -893,7 +896,7 @@ local function undo_entry(entry)
 	return false, "Unknown history entry: " .. tostring(entry.kind)
 end
 
-local function redo_entry(entry)
+local function redo_entry(entry, half_done)
 	if entry.kind == "rename" or entry.kind == "move" then
 		local ok, moved, missing = apply_moves(entry.items, "from", "to")
 		if not ok then
@@ -901,12 +904,19 @@ local function redo_entry(entry)
 		end
 		return true, string.format("Redid %s (%d item%s%s)", entry.kind, moved, moved == 1 and "" or "s", gone_note(missing, "gone since"))
 	elseif entry.kind == "create" or entry.kind == "paste" then
-		local ok, restored, missing = trash_replaced(entry.replaced)
+		local ok, restored, missing = true, nil, nil
+		if not entry.half then
+			ok, restored = trash_replaced(entry.replaced)
+			if ok and entry.replaced and half_done then
+				half_done()
+			end
+		end
 		if ok then
 			ok, restored, missing = restore_paths_from_trash(entry.paths, entry.at)
 			-- the copies can't come back: put the originals back too, or they stay in the trash
 			if not ok then
 				put_back_replaced(entry.replaced)
+				entry.half = nil
 			end
 		end
 		if ok then
@@ -940,9 +950,7 @@ local M = {}
 
 function M:setup()
 	ps.sub("rename", function(body)
-		local from = body and (body.from or body.old)
-		local to = body and (body.to or body.new)
-		from, to = from and path_of(from), to and path_of(to)
+		local from, to = path_of(body.from), path_of(body.to)
 		if from and to then
 			push_undo(self, {
 				kind = "rename",
@@ -1070,13 +1078,19 @@ function M:create()
 	push_undo_sync({
 		kind = "create",
 		paths = { top },
-	}, true)
+	})
 	notify("info", "Created: " .. clean)
 end
 
 function M:undo()
-	local entry = pop_undo()
-	if not entry then
+	-- yazi reports a trash or paste up to 0.5 s after it is done: undoing at once would take the entry before it
+	-- shortcut: a trash or copy still running after this is not waited for, so u undoes the entry before it
+	ya.sleep(0.7)
+	local text = start("_undo_stack", now_stamp())
+	if not text then
+		if undid_new_files() then
+			return notify("warn", "Nothing to undo")
+		end
 		-- Fallback to trash-undo for batches trashed outside or before this session
 		local out = Command("trash-undo"):output() or {}
 		local stdout = (out.stdout or ""):gsub("%s+$", "")
@@ -1092,41 +1106,55 @@ function M:undo()
 		return notify("warn", detail ~= "" and detail or "Nothing to undo")
 	end
 
+	local entry = json_decode(text)
 	if entry.kind == "delete" then
 		-- dropped, not put back: it would sit on top and block every older entry
+		finish("_undo_stack", text)
 		return notify("warn", "Permanent delete cannot be undone")
 	end
-	local ok, msg = undo_entry(entry)
+	local ok, msg = undo_entry(entry, function()
+		entry.half = "1"
+		finish("_undo_stack", text, "_undo_stack", entry)
+		text = json_encode(entry)
+	end)
 	if ok then
-		push_redo_sync(entry)
+		finish("_undo_stack", text, "_redo_stack", entry)
 		notify("info", msg)
 	elseif is_gone(msg) then
+		finish("_undo_stack", text)
 		notify("warn", msg .. " (dropped from history)")
 	else
-		push_undo_sync(entry, false)
+		finish("_undo_stack", text, "_undo_stack", entry)
 		notify("error", msg)
 	end
 end
 
 function M:redo()
-	local entry = pop_redo()
-	if not entry then
+	local text = start("_redo_stack", now_stamp())
+	if not text then
 		-- no fallback to trash-redo: its batches can be days old (an undo that used trash-undo put
 		-- its own redo entry on the stack)
 		return notify("warn", "Nothing to redo")
 	end
 
-	local ok, msg = redo_entry(entry)
+	local entry = json_decode(text)
+	local ok, msg = redo_entry(entry, function()
+		entry.half = "1"
+		finish("_redo_stack", text, "_redo_stack", entry)
+		text = json_encode(entry)
+	end)
 	if ok then
-		push_undo_sync(entry, false)
+		finish("_redo_stack", text, "_undo_stack", entry)
 		notify("info", msg)
 	elseif entry.kind == "trash" and #(entry.paths or {}) == 0 and tostring(msg):find("^nothing to redo") then
 		-- trash-redo dropped that batch (its files are gone): a retry would reach an older batch
+		finish("_redo_stack", text)
 		notify("warn", msg)
 	elseif is_gone(msg) then
+		finish("_redo_stack", text)
 		notify("warn", msg .. " (dropped from history)")
 	else
-		push_redo_sync(entry)
+		finish("_redo_stack", text, "_redo_stack", entry)
 		notify("error", msg)
 	end
 end
@@ -1147,7 +1175,7 @@ function M:entry(job)
 	elseif action == "create" then
 		return self:create()
 	elseif action == "record" then
-		-- only kinds made of paths: a "rename" (made of items) would error on u, losing the entry
+		-- only kinds made of paths: a "rename" (made of items) would error on every u, blocking the older entries
 		local kind = job.args.kind or "create"
 		if kind ~= "create" and kind ~= "paste" and kind ~= "trash" and kind ~= "delete" then
 			return notify("error", "Can't record history kind: " .. tostring(kind))
@@ -1173,7 +1201,7 @@ function M:entry(job)
 				kind = kind,
 				paths = paths,
 				replaced = #replaced > 0 and replaced or nil,
-			}, true)
+			})
 		end
 		return
 	else

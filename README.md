@@ -33,12 +33,13 @@ run = "plugin action-history -- --action=create"
 desc = "Create a file or directory (tracked)"
 ```
 
-Needs `gio` (glib2) for trashing. Optional: `trash-undo` / `trash-redo` on `PATH` (from [yongLivelo/dotfiles](https://github.com/yongLivelo/dotfiles), `.local/bin`), which `u` and `U` fall back to when the history is empty.
+Needs `gio` (glib2) for trashing. Optional: `trash-undo` / `trash-redo` on `PATH` (from [yongLivelo/dotfiles](https://github.com/yongLivelo/dotfiles), `.local/bin`), which `u` and `U` fall back to when the history is empty (see below).
 
 ## Behaviour
 
-- `u` undoes the newest entry, `U` redoes it. Undoing a create or a paste trashes what was made; undoing a trash brings back the copy from that trash, not a newer copy of the same path.
-- With no history left, `u` runs `trash-undo` (restores the last trashed batch, also from outside Yazi), and `U` can redo that. `U` with nothing to redo does nothing.
+- `u` undoes the newest entry, `U` redoes it. Undoing a create or a paste trashes what was made; undoing a trash brings back the copy from that trash, not a newer copy of the same path. `u` first waits 0.7 s, because Yazi reports a trash or paste up to half a second late.
+- Quitting Yazi in the middle of an undo or redo keeps its entry: the same key does the rest next time.
+- With no history left, `u` runs `trash-undo` (restores the last trashed batch, also from outside Yazi), and `U` can redo that. Not while `U` can still redo a create or a paste: the newest files in the trash may be the ones that undo put there, so `u` then says "Nothing to undo". `U` with nothing to redo does nothing.
 - A permanent delete (`D`) can't be undone: `u` says so once and moves on to older entries. So does an entry whose files are gone since (a created file you deleted, a trashed one you emptied from the trash), so it never blocks older ones.
 - All Yazi windows share one history: `$XDG_STATE_HOME/yazi-action-history/history.json` (100 entries).
 - On drives where `gio` won't trash (like `/tmp`), undo uses that drive's own `.Trash-<uid>`, as Yazi's `d` does.

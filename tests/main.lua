@@ -44,6 +44,7 @@ _G.ya = {
   sync = function(fn) return function(...) return fn(_G.plugin_state, ...) end end,
   notify = function(n) table.insert(notes, n.content) end,
   input = function() return nil, 0 end,
+  sleep = function() end,
 }
 local function exists(p)
   local f = io.open(p, "r")
@@ -771,6 +772,87 @@ ok = H.redo_entry(rentry)
 check(true, ok, "undo retry: redo works")
 check("FIRST", readf(work .. "/tr/first.txt"), "undo retry: redo brings back the copy from the first try")
 check("SECOND", readf(work .. "/tr/second.txt"), "undo retry: redo brings back the copy from the retry")
+
+-- 18) yazi reports a trash up to half a second late: u waits for the report instead of undoing the entry before it
+os.execute("mkdir -p " .. work .. "/late")
+writef(work .. "/late/older", "O")
+trashed("aaa", work .. "/late/aaa", os.date("%Y-%m-%dT%H:%M:%S"), "A")
+fresh_state({ { kind = "create", paths = { work .. "/late/older" } } })
+ya.sleep = function(s) if s > 0.5 then subs.trash({ urls = { Url(work .. "/late/aaa") } }) end end
+M:undo()
+ya.sleep = function() end
+check("A", readf(work .. "/late/aaa"), "late trash report: u restores that trash")
+check("O", readf(work .. "/late/older"), "late trash report: the older entry is not undone")
+
+-- 19) one u too many after undoing a create must not run trash-undo, which would bring the file back
+writef(work .. "/late/foo", "F")
+fresh_state({ { kind = "create", paths = { work .. "/late/foo" } } })
+M:undo()
+notes = {}
+M:undo()
+check("gio", table.concat(calls, " "), "u too many: trash-undo not run")
+check("Nothing to undo", notes[1], "u too many: says so")
+M:redo()
+check("F", readf(work .. "/late/foo"), "u too many: U still brings it back")
+
+-- 20) yazi quits halfway through an undo: the entry is still in the history, so u again does the rest.
+-- An error out of Command stands in for the quit
+writef(work .. "/late/n1", "1")
+writef(work .. "/late/n2", "2")
+local halves = { kind = "rename", items = {
+  { from = work .. "/late/o1", to = work .. "/late/n1" }, { from = work .. "/late/o2", to = work .. "/late/n2" } } }
+fresh_state({ halves })
+local quit_cmd, mvs = _G.Command, 0
+_G.Command = function(p)
+  if p == "mv" then mvs = mvs + 1 end
+  if mvs == 2 then error("quit") end
+  return quit_cmd(p)
+end
+check(false, (pcall(M.undo, M)), "quit halfway: the undo is cut off")
+_G.Command, _G.plugin_state = quit_cmd, {}
+M:undo()
+check("1", readf(work .. "/late/o1"), "quit halfway: u again moves the first")
+check("2", readf(work .. "/late/o2"), "quit halfway: u again moves the second")
+-- a new action recorded while an undo runs stays: only the undone entry leaves the undo stack
+M:redo()
+_G.Command = function(p)
+  _G.Command = quit_cmd
+  M:entry({ args = { action = "record", kind = "create", paths = work .. "/late/meanwhile" } })
+  return quit_cmd(p)
+end
+M:undo()
+local left, undone = H.load_state()
+check("create", #left == 1 and left[1].kind, "recorded meanwhile: the new entry stays")
+check("rename", #undone == 1 and undone[1].kind, "recorded meanwhile: the undone entry can be redone")
+-- cut off while trashing: the retry keeps the first try's time, or redo would skip the copies trashed before it
+fresh_state({ { kind = "create", paths = { work .. "/late/older" } } })
+_G.Command = function(p) if p == "gio" then error("quit") end return quit_cmd(p) end
+pcall(M.undo, M)
+_G.Command = quit_cmd
+check("string", type(H.load_state()[1].try_at), "quit while trashing: the first try's time is saved")
+-- cut off halfway through an overwriting paste of two files, at the second file's move back: the retry
+-- must not trash the first one's original (undo) or copy (redo), which is back in place already
+local ow = { kind = "paste", paths = {}, replaced = {} }
+for i = 1, 2 do
+  local d = work .. "/late/ow" .. i
+  writef(d .. ".bak", "OLD")
+  Command("gio"):arg({ "trash", "--", d .. ".bak" }):output()
+  writef(d, "NEW")
+  ow.paths[i], ow.replaced[i] = d, { path = d, backup = d .. ".bak" }
+end
+fresh_state({ ow })
+for _, step in ipairs({ { M.undo, "OLD", "overwrite undo" }, { M.redo, "NEW", "overwrite redo" } }) do
+  mvs = 0
+  _G.Command = function(p)
+    if p == "mv" then mvs = mvs + 1 end
+    if mvs == 4 then error("quit") end
+    return quit_cmd(p)
+  end
+  check(false, (pcall(step[1], M)), step[3] .. " cut off")
+  _G.Command, _G.plugin_state = quit_cmd, {}
+  step[1](M)
+  for i = 1, 2 do check(step[2], readf(ow.paths[i]), step[3] .. " cut off: the retry finishes file " .. i) end
+end
 
 os.execute("rm -rf " .. work)
 if fails == 0 then print("ok: yazi action-history") else os.exit(1) end
