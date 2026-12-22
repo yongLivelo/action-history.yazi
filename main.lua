@@ -224,6 +224,29 @@ local function push_undo(state, entry)
 	commit(state)
 end
 
+-- A trash, paste, move or delete reported by yazi, which reports a big one in groups about 0.5 s apart: a
+-- group soon after this window's last report joins its entry, so one undo takes all of them.
+-- Compared as a table, not by its text: an entry that was undone, or read back after another window's
+-- change, is a new table and is left alone.
+-- shortcut: two actions of one kind that end within 0.7 s become one undo, and a file that takes longer than
+-- that splits its action in two; fine until yazi's events say which action they belong to
+local function push_report(state, entry)
+	ensure_state(state)
+	local last, now = state._undo_stack[#state._undo_stack], ya.time()
+	local joins = last and last == state._reported and last.kind == entry.kind and not last.try_at
+	if joins and now - state._reported_at < 0.7 then
+		local key = entry.items and "items" or "paths"
+		for _, it in ipairs(entry[key]) do
+			table.insert(last[key], it)
+		end
+		commit(state)
+	else
+		push_undo(state, entry)
+		state._reported = entry
+	end
+	state._reported_at = now
+end
+
 local push_undo_sync = ya.sync(push_undo)
 
 local push_redo_sync = ya.sync(function(state, entry)
@@ -333,6 +356,33 @@ local function path_exists(path)
 	return fs.cha(Url(path)) ~= nil
 end
 
+-- Between two drives mv copies, and a full drive leaves a cut-off file under the real name: copy to a temp
+-- name beside the target instead, and delete the source only once that copy has the real name.
+-- %m too: a bind mount of the same drive also needs a copy. A temp name still there after mv -n means a file
+-- appeared at the target: the source stays, which move_path reports
+-- cp -a exits 1 when the drive can't hold an ACL, a date or an owner, where mv only warned: with no other
+-- error the files are copied whole, so go on (LC_ALL=C: the check reads its messages)
+-- find: rm can't empty a read-only folder
+local MOVE = [[from=$1; to=$2
+drives=$(stat -c '%d %m' -- "${from%/*}/" "${to%/*}/")
+if [ "${drives%%
+*}" = "${drives#*
+}" ]; then
+	exec mv -n -T -- "$from" "$to"
+fi
+tmp=$(mktemp -u -- "${to%/*}/.ahcopy.XXXXXX") || exit 1
+drop() { find "$tmp" -type d -exec chmod u+w {} + 2>/dev/null; rm -rf -- "$tmp"; }
+err=$(LC_ALL=C cp -a -T -- "$from" "$tmp" 2>&1)
+code=$?
+if [ "$code" -gt 1 ] || { [ "$code" = 1 ] && printf '%s\n' "$err" | grep -Eqv '^cp: (preserving|failed to preserve) '; }; then
+	printf %s "$err" >&2
+	drop
+	exit 1
+fi
+mv -n -T -- "$tmp" "$to"
+if [ -e "$tmp" ] || [ -L "$tmp" ]; then drop; exit 0; fi
+rm -rf -- "$from"]]
+
 local function move_path(from, to)
 	if not path_exists(from) then
 		return false, "Source missing: " .. from
@@ -346,9 +396,9 @@ local function move_path(from, to)
 	end
 	-- -T: never into a folder that appeared at `to`; -n: never over a file that did. Not
 	-- --update=none-fail, which needs coreutils 9.5; -n exits 0 or 1 on a skip by version, so check the source
-	-- setsid -f: mv outlives a yazi whose terminal closes. Killed mid-copy (another drive), it would leave
-	-- a partial file at `to` that blocks every later undo. -w: wait for it and return its exit code
-	local ok, err = run_cmd("setsid", { "-f", "-w", "mv", "-n", "-T", "--", from, to })
+	-- setsid -f: the move outlives a yazi whose terminal closes. Killed mid-copy (another drive), it would
+	-- leave a temp copy behind. -w: wait for it and return its exit code
+	local ok, err = run_cmd("setsid", { "-f", "-w", "sh", "-c", MOVE, "sh", from, to })
 	if ok and path_exists(from) then
 		return false, "Target already exists: " .. to
 	end
@@ -738,11 +788,13 @@ local function trash_paths(paths)
 	if #existing == 0 then
 		return false, GONE
 	end
-	local args = { "trash", "--" }
-	for _, p in ipairs(existing) do
-		table.insert(args, p)
+	-- 500 at a time: a joined entry (see push_report) can hold more paths than one command line takes
+	local ok, err = true, nil
+	for i = 1, #existing, 500 do
+		if ok then
+			ok, err = run_cmd("gio", { "trash", "--", table.unpack(existing, i, math.min(i + 499, #existing)) })
+		end
 	end
-	local ok, err = run_cmd("gio", args)
 	if ok then
 		return true, #existing
 	end
@@ -979,7 +1031,7 @@ function M:setup()
 				return a.from < b.from
 			end)
 			if #list > 0 then
-				push_undo(self, { kind = "move", items = list })
+				push_report(self, { kind = "move", items = list })
 			end
 		end
 	end)
@@ -987,7 +1039,7 @@ function M:setup()
 	ps.sub("duplicate", function(body)
 		local paths = paths_of(body and body.items, "to")
 		if #paths > 0 then
-			push_undo(self, { kind = "paste", paths = paths })
+			push_report(self, { kind = "paste", paths = paths })
 		end
 	end)
 
@@ -996,14 +1048,14 @@ function M:setup()
 		if #paths > 0 then
 			-- yazi sends this after the trash is written, batched up to 0.5 s later: the copies' time is
 			-- often a second before now, and undo skips copies older than `at`
-			push_undo(self, { kind = "trash", paths = paths, at = now_stamp(3) })
+			push_report(self, { kind = "trash", paths = paths, at = now_stamp(3) })
 		end
 	end)
 
 	ps.sub("delete", function(body)
 		local paths = paths_of(body and body.urls)
 		if #paths > 0 then
-			push_undo(self, { kind = "delete", paths = paths })
+			push_report(self, { kind = "delete", paths = paths })
 		end
 	end)
 

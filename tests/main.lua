@@ -17,9 +17,23 @@ os.execute("rm -rf " .. work .. " && mkdir -p " .. work)
 os.execute("mkdir -p " .. work .. "/bin")
 local real_mv = io.popen("command -v mv"):read("*l")
 local mvf = io.open(work .. "/bin/mv", "w")
-mvf:write('#!/bin/sh\nfor a; do case $a in --update=*) echo "mv: invalid argument $a" >&2; exit 1;; esac; done\n[ -e ' .. work .. '/slow ] && sleep 1\nexec ' .. real_mv .. ' "$@"\n')
+mvf:write('#!/bin/sh\nfor a; do case $a in --update=*) echo "mv: invalid argument $a" >&2; exit 1;; esac; done\n[ -e ' .. work .. '/slow ] && sleep 1\n[ -e ' .. work .. '/full ] && exec cp "$@"\nexec ' .. real_mv .. ' "$@"\n')
 mvf:close()
-os.execute("chmod +x " .. work .. "/bin/mv")
+-- "full" on: the target drive is full, so a copy (cp, or an mv between drives) stops halfway through a file.
+-- "noacl" on: the target drive can't hold ACLs: cp -a copies everything, says so and exits 1
+-- "drives" on: every folder is its own drive, as `stat` tells it
+local real_stat = io.popen("command -v stat"):read("*l")
+for name, body in pairs({
+  cp = '[ -e ' .. work .. '/full ] || { ' .. io.popen("command -v cp"):read("*l") .. ' "$@" || exit; [ ! -e ' .. work .. '/noacl ] || '
+    .. '{ echo "cp: preserving permissions for \'x\': Operation not supported" >&2; exit 1; }; exit 0; }\n'
+    .. 'for to; do from=$last; last=$to; done; head -c 2 "$from" >"$to"; echo "cp: No space left on device" >&2; exit 1',
+  stat = '[ -e ' .. work .. '/drives ] || exec ' .. real_stat .. ' "$@"\nfor dir; do echo "$dir"; done',
+}) do
+  local f = io.open(work .. "/bin/" .. name, "w")
+  f:write("#!/bin/sh\n" .. body .. "\n")
+  f:close()
+end
+os.execute("chmod +x " .. work .. "/bin/*")
 
 -- never touch the real trash or history: state and trash live under work, and the trash commands
 -- are fakes that only record that they ran
@@ -39,12 +53,14 @@ _G.Url = function(p)
   return { path = p, spec = { is_regular = true, is_search = false }, join = function(_, c) return _G.Url(p .. "/" .. c) end }
 end
 _G.cx = { active = { current = { cwd = _G.Url(work) } } }
+_G.clock = 0 -- ya.time(), moved by hand
 _G.ya = {
   -- one plugin state shared by every synced function, as in yazi
   sync = function(fn) return function(...) return fn(_G.plugin_state, ...) end end,
   notify = function(n) table.insert(notes, n.content) end,
   input = function() return nil, 0 end,
   sleep = function() end,
+  time = function() return _G.clock end,
 }
 local function exists(p)
   local f = io.open(p, "r")
@@ -875,6 +891,93 @@ ok, moved = H.undo_entry({ kind = "trash", at = "2026-12-08T10:00:00", paths = {
 check(true, ok, "file, then its folder trashed: undo works")
 check("FILE", readf(work .. "/tr/foo/foo.txt"), "file, then its folder trashed: file back")
 check("REST", readf(work .. "/tr/foo/rest"), "file, then its folder trashed: the folder's own files back")
+
+-- 23) undo of a move between drives onto a full one: no cut-off file is left under the real name, so u
+-- works once there is space
+os.execute("mkdir -p " .. work .. "/usb " .. work .. "/disk")
+writef(work .. "/disk/f", "WHOLE")
+writef(work .. "/drives", "")
+writef(work .. "/full", "")
+fresh_state({ { kind = "move", items = { { from = work .. "/usb/f", to = work .. "/disk/f" } } } })
+M:undo()
+check(true, (notes[1] or ""):find("No space left", 1, true) ~= nil, "full drive: says why")
+check("", io.popen("ls -A " .. work .. "/usb"):read("*a"), "full drive: nothing left on it")
+check("WHOLE", readf(work .. "/disk/f"), "full drive: the source is whole")
+os.remove(work .. "/full")
+M:undo()
+check("WHOLE", readf(work .. "/usb/f"), "full drive: u works once there is space")
+check(false, exists(work .. "/disk/f"), "between drives: the source is gone")
+check("f\n", io.popen("ls -A " .. work .. "/usb"):read("*a"), "between drives: no temp copy left")
+-- a file that appears at the target meanwhile is kept, and so is the source
+writef(work .. "/disk/f", "NEW")
+fs.cha = function(url) if tostring(url.path or url) == work .. "/usb/f" then return nil end return real_cha(url) end
+ok, moved = H.apply_moves({ { from = work .. "/disk/f", to = work .. "/usb/f" } }, "from", "to")
+fs.cha = real_cha
+check("Target already exists: " .. work .. "/usb/f", moved, "between drives, target appeared: refused")
+check("WHOLE", readf(work .. "/usb/f"), "between drives, target appeared: its file kept")
+check("NEW", readf(work .. "/disk/f"), "between drives, target appeared: source kept")
+check("f\n", io.popen("ls -A " .. work .. "/usb"):read("*a"), "between drives, target appeared: no temp copy left")
+-- a drive without ACLs: the copy is whole, so the undo works as it did with mv
+os.remove(work .. "/usb/f")
+writef(work .. "/noacl", "")
+ok, moved = H.apply_moves({ { from = work .. "/disk/f", to = work .. "/usb/f" } }, "from", "to")
+os.remove(work .. "/noacl")
+check(1, moved, "between drives, no ACLs there: moved")
+check("NEW", readf(work .. "/usb/f"), "between drives, no ACLs there: whole")
+check(false, exists(work .. "/disk/f"), "between drives, no ACLs there: the source is gone")
+os.remove(work .. "/drives")
+
+-- 24) yazi reports one big trash, paste or move in groups half a second apart: one u undoes them all
+os.execute("mkdir -p " .. work .. "/grp")
+local function reset()
+  fresh_state({}, {})
+  M.setup(_G.plugin_state)
+end
+local function report(name, after)
+  _G.clock = _G.clock + after
+  subs.trash({ urls = { Url(work .. "/grp/" .. name) } })
+end
+reset()
+for _, n in ipairs({ "g1", "g2", "g3" }) do
+  trashed(n, work .. "/grp/" .. n, os.date("%Y-%m-%dT%H:%M:%S"), n)
+  report(n, 0.5)
+end
+M:undo()
+for _, n in ipairs({ "g1", "g2", "g3" }) do check(n, readf(work .. "/grp/" .. n), "grouped trash: one u restores " .. n) end
+reset()
+subs.duplicate({ items = { { to = Url("/x/1") } } })
+subs.duplicate({ items = { { to = Url("/x/2") } } })
+subs.move({ items = { { from = Url("/x/3"), to = Url("/y/3") } } })
+subs.move({ items = { { from = Url("/x/4"), to = Url("/y/4") } } })
+subs.delete({ urls = { Url("/x/5") } })
+subs.delete({ urls = { Url("/x/6") } })
+local g = H.load_state()
+check("2 2 2", #g == 3 and #g[1].paths .. " " .. #g[2].items .. " " .. #g[3].paths, "grouped paste, move, delete: one entry each")
+-- more paths than one command line takes: trashed in several gio calls, none left out
+writef(work .. "/grp/m")
+local many, sizes, real_command = {}, {}, Command
+for i = 1, 501 do many[i] = work .. "/grp/m" end
+_G.Command = function()
+  return { arg = function(self, a) sizes[#sizes + 1] = #a - 2 return self end, output = function() return { status = { success = true } } end }
+end
+ok = H.undo_entry({ kind = "paste", paths = many })
+_G.Command = real_command
+check(true, ok, "501 pasted files: undo works")
+check("500 1", table.concat(sizes, " "), "501 pasted files: two gio calls")
+-- kept apart: a later action, an entry whose undo has started, and one another window recorded
+reset()
+report("a", 0)
+report("b", 1)
+check(2, #H.load_state(), "a later trash: its own entry")
+_G.plugin_state._undo_stack[2].try_at = "2026-12-08T10:00:00"
+report("c", 0.1)
+check(3, #H.load_state(), "a report during an undo: its own entry")
+local own = _G.plugin_state
+_G.plugin_state = {}
+M:entry({ args = { action = "record", kind = "trash", paths = "/x/other" } })
+_G.plugin_state = own
+report("d", 0.1)
+check(5, #H.load_state(), "after another window's entry: its own entry")
 
 os.execute("rm -rf " .. work)
 if fails == 0 then print("ok: yazi action-history") else os.exit(1) end
