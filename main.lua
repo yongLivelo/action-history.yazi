@@ -235,9 +235,10 @@ local function push_report(state, entry)
 	local last, now = state._undo_stack[#state._undo_stack], ya.time()
 	local joins = last and last == state._reported and last.kind == entry.kind and not last.try_at
 	if joins and now - state._reported_at < 0.7 then
-		local key = entry.items and "items" or "paths"
-		for _, it in ipairs(entry[key]) do
-			table.insert(last[key], it)
+		for _, key in ipairs({ "items", "paths", "from" }) do
+			for _, it in ipairs(entry[key] or {}) do
+				table.insert(last[key], it)
+			end
 		end
 		commit(state)
 	else
@@ -325,11 +326,11 @@ local function path_of(u)
 	end
 end
 
--- the local paths of a list of Urls, or of each item's `key` Url; a remote one adds nothing
-local function paths_of(list, key)
+-- the local paths of a list of Urls; a remote one adds nothing
+local function paths_of(list)
 	local paths = {}
-	for _, it in ipairs(list or {}) do
-		paths[#paths + 1] = path_of(key and it[key] or it)
+	for _, u in ipairs(list or {}) do
+		paths[#paths + 1] = path_of(u)
 	end
 	return paths
 end
@@ -620,11 +621,11 @@ local function apply_moves(items, from_key, to_key)
 	return true, moved, missing
 end
 
--- an error no retry can fix (the entry's files are gone): such an entry is dropped, not put back on
+-- an error no retry can fix (the entry's files are gone, or a pasted folder was merged): such an entry is dropped, not put back on
 -- top, where it would fail again on every press and block every older entry for good
 local function is_gone(msg)
 	msg = tostring(msg)
-	return msg == GONE or msg:find("^Source missing: ") ~= nil or msg:find("^No matching trashed item") ~= nil
+	return msg == GONE or msg:find("^Source missing: ") ~= nil or msg:find("^No matching trashed item") ~= nil or msg:find("^Not undone: ") ~= nil
 end
 
 local function decode_trash_path(path)
@@ -711,6 +712,27 @@ local function now_stamp(ago)
 	return os.date("%Y-%m-%dT%H:%M:%S", os.time() - (ago or 0))
 end
 
+-- A forced paste (`paste --force`) merges a folder into one of the same name, and yazi reports only that folder:
+-- trashing it would take the files it held before too. Returns an error if a pasted folder holds a name its
+-- source doesn't have. A source that is gone or remote ("") can't tell, so that is an error too.
+local function check_merged(entry)
+	for i, from in ipairs(entry.from or {}) do
+		local to = entry.paths[i]
+		local cha = fs.cha(Url(to))
+		if cha and cha.is_dir then
+			local ok, names = run_cmd("find", { to, "-mindepth", "1", "-printf", "%P\\0" })
+			if not ok then
+				return "Not undone: can't read all of " .. to
+			end
+			for name in names:gmatch("[^\0]+") do
+				if from == "" or not path_exists(from .. "/" .. name) then
+					return ("Not undone: %s holds files its source doesn't have (%s)"):format(to, name)
+				end
+			end
+		end
+	end
+end
+
 -- before: a trash entry's time, picks the copy from that trash. Without it, a copy of the same path
 -- trashed earlier or later (a new file of that name, trashed by undoing its create) could come back.
 -- shortcut: second resolution, and a yazi trash's time is set 3 s back (see the "trash" event), so a copy
@@ -739,9 +761,9 @@ local function restore_paths_from_trash(paths, before)
 	local matches = {}
 	for _, dir in ipairs(trash_dirs(real_paths)) do
 		-- NUL-separated: a trashed name may hold a newline
-		local ok_ls, listing = run_cmd("find", { dir.info, "-mindepth", "1", "-maxdepth", "1", "-printf", "%f\\0" })
+		local ok_ls, listing = run_cmd("find", { dir.info, "-mindepth", "1", "-maxdepth", "1", "-printf", "%T@ %f\\0" })
 		if ok_ls and listing then
-			for name in tostring(listing):gmatch("[^\0]+") do
+			for mtime, name in tostring(listing):gmatch("([^ \0]+) ([^\0]+)") do
 				if name:match("%.trashinfo$") then
 					local info_path = dir.info .. "/" .. name
 					local info = read_trash_info(info_path)
@@ -755,6 +777,7 @@ local function restore_paths_from_trash(paths, before)
 						matches[#matches + 1] = {
 							orig = wanted[info.path],
 							date = info.date,
+							mtime = mtime,
 							info = info_path,
 							file = dir.files .. "/" .. name:gsub("%.trashinfo$", ""),
 						}
@@ -766,7 +789,12 @@ local function restore_paths_from_trash(paths, before)
 	-- `before` is at or before the time that trash was written (for a yazi trash, the event's time
 	-- moved back; see the "trash" event), so that trash's copy is the oldest one at or after it;
 	-- copies trashed later come after it. Without `before`, the newest copy.
+	-- Dates are whole seconds: of two copies in one second, the newest (its info file's time, compared as text:
+	-- a number would lose digits), as undo and redo take the last action first.
 	table.sort(matches, function(a, b)
+		if a.date == b.date then
+			return a.mtime > b.mtime
+		end
 		if before then
 			return a.date < b.date
 		end
@@ -957,6 +985,10 @@ local function undo_entry(entry, half_done)
 		local at = entry.try_at or now_stamp()
 		local ok, err = false, GONE
 		if not entry.half then
+			local merged = check_merged(entry)
+			if merged then
+				return false, merged
+			end
 			ok, err = trash_paths(entry.paths)
 		end
 		local trashed = ok and err
@@ -1021,12 +1053,18 @@ local function redo_entry(entry, half_done)
 				half_done()
 			end
 		end
+		-- a copy came back, now or in an earlier try: the originals are all in the trash, so it is not one of them
+		local back = false
 		if ok then
 			ok, restored, missing = restore_paths_from_trash(entry.paths, entry.at)
+			for _, r in ipairs(entry.replaced or {}) do
+				back = back or path_exists(r.path)
+			end
 		end
 		-- the originals can't be trashed or the copies can't come back: put the originals back, or they stay
-		-- in the trash or under their backup name
-		if not ok then
+		-- in the trash or under their backup name. Not once a copy is back: the next try would trash it as an
+		-- original, so entry.half stays and that try only brings back the rest (none if they are gone)
+		if not ok and (not back or is_gone(restored)) then
 			put_back_replaced(entry.replaced)
 			entry.half = nil
 		end
@@ -1090,9 +1128,16 @@ function M:setup()
 	end)
 
 	ps.sub("duplicate", function(body)
-		local paths = paths_of(body and body.items, "to")
+		local paths, from = {}, {}
+		for _, it in ipairs(body and body.items or {}) do
+			local to = path_of(it.to)
+			if to then
+				paths[#paths + 1] = to
+				from[#paths] = path_of(it.from) or ""
+			end
+		end
 		if #paths > 0 then
-			push_report(self, { kind = "paste", paths = paths })
+			push_report(self, { kind = "paste", paths = paths, from = from })
 		end
 	end)
 

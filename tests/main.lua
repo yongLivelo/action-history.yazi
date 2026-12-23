@@ -1005,14 +1005,15 @@ end
 M:undo()
 for _, n in ipairs({ "g1", "g2", "g3" }) do check(n, readf(work .. "/grp/" .. n), "grouped trash: one u restores " .. n) end
 reset()
-subs.duplicate({ items = { { to = Url("/x/1") } } })
-subs.duplicate({ items = { { to = Url("/x/2") } } })
+subs.duplicate({ items = { { from = Url("/w/1"), to = Url("/x/1") } } })
+subs.duplicate({ items = { { from = Url("/w/2"), to = Url("/x/2") } } })
 subs.move({ items = { { from = Url("/x/3"), to = Url("/y/3") } } })
 subs.move({ items = { { from = Url("/x/4"), to = Url("/y/4") } } })
 subs.delete({ urls = { Url("/x/5") } })
 subs.delete({ urls = { Url("/x/6") } })
 local g = H.load_state()
 check("2 2 2", #g == 3 and #g[1].paths .. " " .. #g[2].items .. " " .. #g[3].paths, "grouped paste, move, delete: one entry each")
+check("/w/1 /w/2", table.concat(g[1].from or {}, " "), "grouped paste: each copy keeps its source")
 -- more paths than one command line takes: trashed in several gio calls, none left out
 writef(work .. "/grp/m")
 local many, sizes, real_command = {}, {}, Command
@@ -1038,6 +1039,79 @@ M:entry({ args = { action = "record", kind = "trash", paths = "/x/other" } })
 _G.plugin_state = own
 report("d", 0.1)
 check(5, #H.load_state(), "after another window's entry: its own entry")
+
+-- 25) a redo of an overwriting paste that brings one copy back and fails on the other, twice: the copy that is
+-- back is not trashed as an original, the next U brings the other one, and u puts both originals back
+os.execute("mkdir -p " .. work .. "/half")
+local h1, h2 = work .. "/half/a", work .. "/half/bb" -- the shorter path comes back first
+for _, d in ipairs({ h1, h2 }) do
+  writef(d .. ".bak", "OLD")
+  Command("gio"):arg({ "trash", "--", d .. ".bak" }):output()
+  writef(d, "NEW")
+end
+fresh_state({}, {})
+M:entry({ args = { action = "record", kind = "paste", paths = h1 .. "\n" .. h2, replaced = h1 .. "\t" .. h1 .. ".bak\n" .. h2 .. "\t" .. h2 .. ".bak" } })
+M:undo()
+_G.Command = function(p)
+  local c = real_command(p)
+  local run = c.output
+  function c:output()
+    if p == "setsid" and self._args[#self._args] == h2 then
+      return { status = { success = false, code = 1 }, stdout = "", stderr = "No space left on device" }
+    end
+    return run(self)
+  end
+  return c
+end
+for try = 1, 2 do
+  M:redo()
+  check("No space left on device", notes[#notes], "half redo, try " .. try .. ": says why")
+  check("NEW", readf(h1), "half redo, try " .. try .. ": the copy that came back stays")
+end
+_G.Command = real_command
+M:redo()
+check("NEW NEW", tostring(readf(h1)) .. " " .. tostring(readf(h2)), "half redo: the next U brings the rest")
+M:undo()
+check("OLD OLD", tostring(readf(h1)) .. " " .. tostring(readf(h2)), "half redo: u then puts both originals back")
+
+-- 26) copies of one path trashed in the same second: the newest comes back, by its info file's time
+local tinfo, tfiles = work .. "/xdg-data/Trash/info/", work .. "/xdg-data/Trash/files/"
+for _, at in ipairs({ false, "2026-12-08T10:00:00" }) do
+  for i = 1, 8 do
+    local n = (i * 5) % 8 -- 5 is the newest, neither first nor last written
+    writef(tfiles .. "tie" .. n, tostring(n))
+    writef(tinfo .. "tie" .. n .. ".trashinfo", "[Trash Info]\nPath=" .. work .. "/half/tie\nDeletionDate=2026-12-08T10:00:00\n")
+    os.execute("touch -d '2026-12-08 10:00:00.00000010" .. (n == 5 and 9 or n) .. "' " .. tinfo .. "tie" .. n .. ".trashinfo")
+  end
+  H.undo_entry({ kind = "trash", paths = { work .. "/half/tie" }, at = at or nil })
+  check("5", readf(work .. "/half/tie"), "same second: the newest copy, at " .. tostring(at))
+  os.execute("rm -f " .. work .. "/half/tie " .. tinfo .. "tie* " .. tfiles .. "tie*")
+end
+
+-- 27) a forced paste merges a folder into one of the same name: undo leaves it, for the files it held before
+os.execute("mkdir -p " .. work .. "/mg/src/d/sub " .. work .. "/mg/dst/d/sub")
+local md, ms = work .. "/mg/dst/d", work .. "/mg/src/d"
+local function paste(from, to)
+  fresh_state({}, {})
+  subs.duplicate({ items = { { from = Url(from), to = Url(to) } } })
+  M:undo()
+  return notes[1]
+end
+for _, d in ipairs({ md, ms }) do writef(d .. "/sub/new one", "NEW") end
+writef(md .. "/sub/old", "OLD")
+check("Not undone: " .. md .. " holds files its source doesn't have (sub/old) (dropped from history)", paste(ms, md), "merged paste: says why")
+check("OLD", readf(md .. "/sub/old"), "merged paste: the older file stays")
+check(0, #H.load_state(), "merged paste: dropped, so it doesn't block older entries")
+os.remove(md .. "/sub/old")
+check("Undid paste (trashed 1 item)", paste(ms, md), "folder paste, not merged: undone")
+check(false, exists(md), "folder paste, not merged: the copy is gone")
+-- the source is gone: a folder stays, as nothing tells what was pasted; a file is still undone
+os.execute("mkdir -p " .. md)
+writef(md .. "/f", "F")
+paste(work .. "/mg/nowhere", md)
+check("F", readf(md .. "/f"), "folder paste, source gone: stays")
+paste(work .. "/mg/nowhere", md .. "/f")
+check(nil, readf(md .. "/f"), "file paste, source gone: undone")
 
 os.execute("rm -rf " .. work)
 if fails == 0 then print("ok: yazi action-history") else os.exit(1) end
