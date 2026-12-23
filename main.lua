@@ -168,6 +168,14 @@ local function load_state(raw)
 	end
 	local undo = type(data.undo) == "table" and data.undo or {}
 	local redo = type(data.redo) == "table" and data.redo or {}
+	-- older versions saved a trash-undo without its paths: which files it restored is unknown, so drop it
+	for _, stack in ipairs({ undo, redo }) do
+		for i = #stack, 1, -1 do
+			if stack[i].kind == "trash" and #(stack[i].paths or {}) == 0 then
+				table.remove(stack, i)
+			end
+		end
+	end
 	return undo, redo
 end
 
@@ -402,28 +410,54 @@ local SAME_MOUNT = [[same_mount() {
 }
 ]]
 
+-- copy ARGS: cp -a that fails only when a file isn't copied whole. cp -a exits 1 when the drive can't hold an ACL,
+-- a date or an owner, where mv only warned: with no other error, go on (LC_ALL=C: the check reads its messages)
+-- drop PATHS: delete them; find: rm can't empty a read-only folder
+local COPY = [[copy() {
+	err=$(LC_ALL=C cp -a "$@" 2>&1)
+	code=$?
+	if [ "$code" -gt 1 ] || { [ "$code" = 1 ] && printf '%s\n' "$err" | grep -Eqv '^cp: (preserving|failed to preserve) '; }; then
+		printf %s "$err" >&2
+		return 1
+	fi
+}
+drop() {
+	[ $# -gt 0 ] || return 0
+	find "$@" -type d -exec chmod u+w {} + 2>/dev/null
+	rm -rf -- "$@"
+}
+]]
+
 -- Between two drives mv copies, and a full drive leaves a cut-off file under the real name: copy to a temp
 -- name beside the target instead, and delete the source only once that copy has the real name.
 -- A temp name still there after mv -n means a file appeared at the target: the source stays, which move_path reports
--- cp -a exits 1 when the drive can't hold an ACL, a date or an owner, where mv only warned: with no other
--- error the files are copied whole, so go on (LC_ALL=C: the check reads its messages)
--- find: rm can't empty a read-only folder
-local MOVE = SAME_MOUNT .. [[from=$1; to=$2
+local MOVE = SAME_MOUNT .. COPY .. [[from=$1; to=$2
 if same_mount "${from%/*}/" "${to%/*}/"; then
 	exec mv -n -T -- "$from" "$to"
 fi
 tmp=$(mktemp -u -- "${to%/*}/.ahcopy.XXXXXX") || exit 1
-drop() { find "$1" -type d -exec chmod u+w {} + 2>/dev/null; rm -rf -- "$1"; }
-err=$(LC_ALL=C cp -a -T -- "$from" "$tmp" 2>&1)
-code=$?
-if [ "$code" -gt 1 ] || { [ "$code" = 1 ] && printf '%s\n' "$err" | grep -Eqv '^cp: (preserving|failed to preserve) '; }; then
-	printf %s "$err" >&2
-	drop "$tmp"
-	exit 1
-fi
+copy -T -- "$from" "$tmp" || { drop "$tmp"; exit 1; }
 mv -n -T -- "$tmp" "$to"
 if [ -e "$tmp" ] || [ -L "$tmp" ]; then drop "$tmp"; exit 0; fi
 drop "$from"]]
+
+-- MOVE for files of one folder that go to folder $1 (ending in /) on another drive and keep their names: one copy
+-- into a temp folder there. Whatever it can't move keeps its source, and move_all moves that one by itself: a
+-- read-only folder (can't be renamed out of the temp folder), a name taken since, or all of them when the copy
+-- fails (no space for all at once, or one unreadable file).
+-- -w: sources that can't be deleted would all be left in both places
+local MOVE_GROUP = COPY .. [[to=$1; shift
+[ -w "${1%/*}/" ] && tmp=$(mktemp -d -- "$to.ahcopy.XXXXXX") || exit 1
+copy -- "$@" "$tmp" || { drop "$tmp"; exit 1; }
+find "$tmp" -mindepth 1 -maxdepth 1 -exec mv -n -t "$to" -- {} +
+for from; do
+	shift
+	name=${from##*/}
+	[ -e "$tmp/$name" ] || [ -L "$tmp/$name" ] && continue
+	if [ -e "$to$name" ] || [ -L "$to$name" ]; then set -- "$@" "$from"; fi
+done
+drop "$tmp"
+drop "$@"]]
 
 local function move_path(from, to)
 	if not path_exists(from) then
@@ -457,8 +491,9 @@ local MOVE_PAIRS = [[while [ $# -gt 0 ]; do mv -n -T -- "$1" "$2" || exit; shift
 -- Move each { from =, to = } of a list in order, up to the first error; moved(it) runs after each one moved.
 -- move_path starts four programs per file, so neighbours that go from one folder to another on the same drive (or
 -- stay in one) share a command: one mv when they keep their names, one shell with an mv for each when they don't
--- (a bulk rename). As in move_path, -n with -t or -T never replaces a file or enters a folder that appeared at the
--- target, and setsid lets it finish when the terminal closes.
+-- (a bulk rename). Between drives, those that keep their names share one copy (MOVE_GROUP). As in move_path, -n with
+-- -t or -T never replaces a file or enters a folder that appeared at the target, and setsid lets it finish when the
+-- terminal closes.
 local function move_all(list, moved)
 	local i = 1
 	while i <= #list do
@@ -482,24 +517,27 @@ local function move_all(list, moved)
 			fs.create("dir_all", Url(to_dir))
 			together = run_cmd("sh", { "-c", SAME_MOUNT .. 'same_mount "$1" "$2"', "sh", from_dir, to_dir }) -- as MOVE decides it
 		end
-		local ok, err
+		local ok, err, shared = true, nil, true
 		if together and renamed then
 			ok, err = run_cmd("setsid", { "-f", "-w", "sh", "-c", MOVE_PAIRS, "sh", table.unpack(moves) })
 		elseif together then
 			ok, err = run_cmd("setsid", { "-f", "-w", "mv", "-n", "-t", to_dir, "--", table.unpack(group) })
+		elseif #group > 1 and not renamed then
+			run_cmd("setsid", { "-f", "-w", "sh", "-c", MOVE_GROUP, "sh", to_dir, table.unpack(group) })
+		else
+			shared = false
 		end
 		for j = i, i + math.max(#group, 1) - 1 do
 			local it = list[j]
-			if not together then
-				ok, err = move_path(it.from, it.to)
-				if not ok then
-					return false, err
-				end
+			if shared and not path_exists(it.from) then
 				moved(it)
-			elseif not path_exists(it.from) then
-				moved(it)
-			elseif ok then
+			elseif ok and together then
 				ok, err = false, "Target already exists: " .. it.to
+			elseif ok then
+				ok, err = move_path(it.from, it.to)
+				if ok then
+					moved(it)
+				end
 			end
 		end
 		if not ok then
@@ -1102,13 +1140,6 @@ local function undo_entry(entry, half_done)
 				gone_note(lost, "overwritten no longer in the trash")
 			)
 	elseif entry.kind == "trash" then
-		if not entry.paths or #entry.paths == 0 then
-			local ok, err = run_cmd("trash-undo", {})
-			if not ok then
-				return false, err
-			end
-			return true, "Restored last trashed batch"
-		end
 		-- no fallback to trash-undo here: it restores the newest batch, which may be unrelated files
 		local ok, restored, missing = restore_paths_from_trash(entry.paths, entry.at)
 		if ok then
@@ -1156,13 +1187,6 @@ local function redo_entry(entry, half_done)
 		end
 		return false, restored
 	elseif entry.kind == "trash" then
-		if not entry.paths or #entry.paths == 0 then
-			local ok, err = run_cmd("trash-redo", {})
-			if not ok then
-				return false, err
-			end
-			return true, "Re-trashed restored batch"
-		end
 		-- no fallback to trash-redo here: it re-trashes the newest trash-undo batch, which may be unrelated files
 		-- taken before the trash, like a recorded trash: the next undo restores these copies
 		local at = entry.try_at or now_stamp() -- a retry keeps the first try's time, as in undo
@@ -1320,6 +1344,20 @@ function M:create()
 	notify("info", "Created: " .. clean)
 end
 
+-- The paths trash-undo says it restored. None if a line is anything else: a name with a line break comes in
+-- pieces, and redo would trash whatever file a piece names
+local function restored_paths(stdout)
+	local paths = {}
+	for line in stdout:gmatch("([^\n]*)\n") do
+		local path = line:match("^restored: (/.*)$")
+		if not path and not line:find("^exists, skipped: /") then
+			return {}
+		end
+		paths[#paths + 1] = path
+	end
+	return paths
+end
+
 function M:undo()
 	-- yazi reports a trash or paste up to 0.5 s after it is done: undoing at once would take the entry before it
 	-- shortcut: a trash or copy still running after this is not waited for, so u undoes the entry before it
@@ -1331,11 +1369,12 @@ function M:undo()
 		end
 		-- Fallback to trash-undo for batches trashed outside or before this session
 		local out = Command("trash-undo"):output() or {}
+		local paths = restored_paths(out.stdout or "")
 		local stdout = (out.stdout or ""):gsub("%s+$", "")
 		local stderr = (out.stderr or ""):gsub("%s+$", "")
 		-- a partial restore exits 1 but still recorded what came back: U can re-trash that
-		if stdout:find("restored: ", 1, true) then
-			push_redo_sync({ kind = "trash", paths = {} })
+		if #paths > 0 then
+			push_redo_sync({ kind = "trash", paths = paths })
 		end
 		if out.status and out.status.success then
 			return notify("info", stdout ~= "" and stdout or "Restored last trashed batch")
@@ -1371,7 +1410,7 @@ function M:redo()
 	local text = start("_redo_stack", now_stamp())
 	if not text then
 		-- no fallback to trash-redo: its batches can be days old (an undo that used trash-undo put
-		-- its own redo entry on the stack)
+		-- the paths it restored on the stack)
 		return notify("warn", "Nothing to redo")
 	end
 
@@ -1384,10 +1423,6 @@ function M:redo()
 	if ok then
 		finish("_redo_stack", text, "_undo_stack", entry)
 		notify("info", msg)
-	elseif entry.kind == "trash" and #(entry.paths or {}) == 0 and tostring(msg):find("^nothing to redo") then
-		-- trash-redo dropped that batch (its files are gone): a retry would reach an older batch
-		finish("_redo_stack", text)
-		notify("warn", msg)
 	elseif is_gone(msg) then
 		finish("_redo_stack", text)
 		notify("warn", msg .. " (dropped from history)")

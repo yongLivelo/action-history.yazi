@@ -28,7 +28,7 @@ local real_findmnt = io.popen("command -v findmnt"):read("*l")
 for name, body in pairs({
   cp = '[ -e ' .. work .. '/full ] || { ' .. io.popen("command -v cp"):read("*l") .. ' "$@" || exit; [ ! -e ' .. work .. '/noacl ] || '
     .. '{ echo "cp: preserving permissions for \'x\': Operation not supported" >&2; exit 1; }; exit 0; }\n'
-    .. 'for to; do from=$last; last=$to; done; head -c 2 "$from" >"$to"; echo "cp: No space left on device" >&2; exit 1',
+    .. 'for to; do from=$last; last=$to; done; [ ! -d "$to" ] || to=$to/${from##*/}; head -c 2 "$from" >"$to"; echo "cp: No space left on device" >&2; exit 1',
   stat = '[ -e ' .. work .. '/drives ] || exec ' .. real_stat .. ' "$@"\nfor dir; do echo "$dir"; done',
   findmnt = '[ -e ' .. work .. '/binds ] || exec ' .. real_findmnt .. ' "$@"\nfor dir; do :; done; echo "$dir"',
 }) do
@@ -48,7 +48,8 @@ os.getenv = function(k)
 end
 local calls, notes = {}, {}
 local gio_refuses = false
-local fake = { ["trash-undo"] = "restored: some other file", ["trash-redo"] = "trashed: some other file" }
+local restored_file = work .. "/restored file" -- what the fake trash-undo says it restored
+local fake = { ["trash-undo"] = "restored: " .. restored_file .. "\n", ["trash-redo"] = "" }
 
 local subs = {}
 _G.ps = { sub = function(kind, fn) subs[kind] = fn end }
@@ -314,33 +315,48 @@ fresh_state({}, {})
 M:redo()
 check("", table.concat(calls, " "), "empty redo: trash-redo not run")
 check("Nothing to redo", notes[1], "empty redo: says so")
--- but an undo that fell back to trash-undo can still be redone in the same session
+-- but what an undo restored with trash-undo can be trashed again, by its own path: trash-redo takes whatever
+-- trash-undo restored last
+writef(restored_file, "OLD")
 fresh_state({}, {})
 M:undo()
 M:redo()
-check("trash-undo trash-redo", table.concat(calls, " "), "fallback undo is redone with trash-redo")
--- a partial trash-undo (some restored, one failed) exits 1, but what came back can still be redone
-fake["trash-undo"] = { stdout = "restored: a\n", stderr = "failed: b", code = 1 }
+check("trash-undo gio", table.concat(calls, " "), "fallback undo is redone without trash-redo")
+check(nil, readf(restored_file), "fallback undo, redone: the file is in the trash again")
+-- ...and a newer trash is not what the next undo of it brings back
+writef(work .. "/new.txt", "NEW")
+M:entry({ args = { action = "record", kind = "create", paths = work .. "/new.txt" } })
+M:undo()
+M:undo()
+check("OLD", readf(restored_file), "fallback undo, redone and undone: the same file is back")
+check(nil, readf(work .. "/new.txt"), "fallback undo, redone and undone: the newer trash stays there")
+-- a partial trash-undo (some restored, one in the way, one failed) exits 1, but what came back can still be redone
+local restored_line = fake["trash-undo"]
+fake["trash-undo"] = { stdout = restored_line .. "exists, skipped: /b\n", stderr = "failed: /c", code = 1 }
 fresh_state({}, {})
 M:undo()
-check("restored: a\nfailed: b", notes[1], "partial fallback undo: shows both outputs")
+check(restored_line .. "exists, skipped: /b\nfailed: /c", notes[1], "partial fallback undo: shows both outputs")
 M:redo()
-check("trash-undo trash-redo", table.concat(calls, " "), "partial fallback undo is redone with trash-redo")
--- nothing restored (all in the way): no redo, so U never re-trashes an older batch
-fake["trash-undo"] = { stdout = "exists, skipped: a", code = 1 }
+check(nil, readf(restored_file), "partial fallback undo: what came back is trashed again")
+-- nothing restored (all in the way): no redo
+fake["trash-undo"] = { stdout = "exists, skipped: /a\n", code = 1 }
 fresh_state({}, {})
 M:undo()
-M:redo()
-check("trash-undo", table.concat(calls, " "), "blocked fallback undo: nothing to redo")
-fake["trash-undo"] = "restored: some other file"
--- trash-redo dropped a batch whose files are gone: U again must not run it (it would reach an older batch)
-fake["trash-redo"] = { stdout = "nothing to redo: the restored files are gone (batch dropped)", code = 1 }
-fresh_state({}, {})
-M:undo()
-M:redo()
-M:redo()
-check("trash-undo trash-redo", table.concat(calls, " "), "gone fallback batch: U again does not run trash-redo")
-fake["trash-redo"] = "trashed: some other file"
+check(0, #select(2, H.load_state()), "blocked fallback undo: nothing to redo")
+-- a restored name with a line break comes in pieces: no redo, so U never trashes the file a piece names
+for _, name in ipairs({ "two\nlines", "two\n" }) do
+  fake["trash-undo"] = "restored: /x/" .. name .. "\n"
+  fresh_state({}, {})
+  M:undo()
+  check(0, #select(2, H.load_state()), "fallback undo of a name with a line break: nothing to redo")
+end
+fake["trash-undo"] = restored_line
+-- entries without paths, saved by older versions for a trash-undo: dropped, and the others kept
+local named = { kind = "trash", paths = { "/x/named" } }
+H.save_state({ { kind = "trash", paths = {} }, named }, { named, { kind = "trash", paths = {} } })
+local kept_undo, kept_redo = H.load_state()
+check("1 1", #kept_undo .. " " .. #kept_redo, "old entries without paths: dropped")
+check("/x/named /x/named", kept_undo[1].paths[1] .. " " .. kept_redo[1].paths[1], "old entries without paths: the others stay")
 
 -- 10) two yazi windows share one history: a change in one never drops the other's entries
 fresh_state({}, {})
@@ -383,7 +399,7 @@ local function history()
   local names = {}
   for i, stack in ipairs({ H.load_state() }) do
     names[i] = {}
-    for _, e in ipairs(stack) do table.insert(names[i], ((e.paths[1] or "batch"):match("[^/]+$"))) end
+    for _, e in ipairs(stack) do table.insert(names[i], (e.paths[1]:match("[^/]+$"))) end
     names[i] = table.concat(names[i], " ")
   end
   return names[1] .. " | " .. names[2]
@@ -424,7 +440,7 @@ record_during(2, function() M:undo() end)
 check("other | made", history(), "write race: the end of an undo")
 fresh_state({}, {})
 record_during(1, function() M:undo() end)
-check("other | batch", history(), "write race: the redo of a trash-undo")
+check("other | restored file", history(), "write race: the redo of a trash-undo")
 
 -- a record of a kind that takes no paths (rename) is refused, not stored to error and vanish on u
 fresh_state({}, {})
@@ -1085,7 +1101,7 @@ check(true, ok, "between drives, read-only folder: undo works")
 check("RO\n", readf(work .. "/usb/d/ro/f"), "between drives, read-only folder: moved whole")
 check(false, exists(work .. "/disk/d"), "between drives, read-only folder: the source is gone")
 os.execute("chmod -R u+w " .. work .. "/usb " .. work .. "/disk")
--- two files that could share one mv: copied one by one between drives
+-- two files that could share one mv: they share one copy between drives
 writef(work .. "/disk/m1", "M1")
 writef(work .. "/disk/m2", "M2")
 local function setsids(fn)
@@ -1095,11 +1111,44 @@ local function setsids(fn)
   _G.Command = real
   return n
 end
-check(2, setsids(function()
+check(1, setsids(function()
   ok = H.apply_moves({ { from = work .. "/disk/m1", to = work .. "/usb/m1" }, { from = work .. "/disk/m2", to = work .. "/usb/m2" } }, "from", "to")
-end), "between drives, two files: one copy each")
+end), "between drives, two files: one command")
 check(true, ok, "between drives, two files: works")
 check("M1M2", (readf(work .. "/usb/m1") or "") .. (readf(work .. "/usb/m2") or ""), "between drives, two files: both moved")
+-- a group with odd names, a link, a read-only folder (it can't be renamed out of the temp folder) and a name
+-- that is taken after the checks: that one stays and the undo says so, the others move
+os.execute("mkdir -p " .. work .. "/disk/g " .. work .. "/usb/g/late && cd " .. work .. "/disk/g && echo H >.h && echo N >-n && ln -s nowhere link"
+  .. " && mkdir ro && echo RO >ro/f && chmod 555 ro && echo L >late && echo Z >'z z'")
+local mixed = {}
+for i, n in ipairs({ ".h", "-n", "link", "ro", "z z", "late" }) do mixed[i] = { from = work .. "/usb/g/" .. n, to = work .. "/disk/g/" .. n } end
+local real_exists = fs.cha
+fs.cha = function(url)
+  local p = tostring(url.path or url)
+  if p == work .. "/usb/g/late" then return nil end
+  if p:match("/link$") then return os.execute("test -L '" .. p .. "'") and {} or nil end -- as yazi: the link itself
+  return real_exists(url)
+end
+ok, moved = H.apply_moves(mixed, "to", "from")
+fs.cha = real_exists
+check("Target already exists: " .. work .. "/usb/g/late", moved, "between drives, group: says which name is taken")
+check("late\n", io.popen("ls -A " .. work .. "/disk/g"):read("*a"), "between drives, group: only that source is left")
+check("-n .h late link ro z z ", io.popen("cd " .. work .. "/usb/g && LC_ALL=C ls -A | tr '\\n' ' '"):read("*a"), "between drives, group: the rest moved, no temp folder left")
+check("RO\n", readf(work .. "/usb/g/ro/f"), "between drives, group: the read-only folder is whole")
+check("nowhere\n", io.popen("readlink " .. work .. "/usb/g/link"):read("*a"), "between drives, group: the link is still a link")
+check("", io.popen("ls -A " .. work .. "/usb/g/late"):read("*a"), "between drives, group: nothing put into the folder in the way")
+-- one file can't be copied: the others still move, one by one
+os.execute("mkdir -p " .. work .. "/disk/e " .. work .. "/usb/e && cd " .. work .. "/disk/e && echo 1 >1 && echo 2 >2 && chmod 000 2")
+ok, moved = H.apply_moves({ { from = work .. "/disk/e/1", to = work .. "/usb/e/1" }, { from = work .. "/disk/e/2", to = work .. "/usb/e/2" } }, "from", "to")
+check(true, not ok and moved:find("Permission denied", 1, true) ~= nil, "between drives, group copy fails: says why")
+check("1\n", io.popen("ls -A " .. work .. "/usb/e"):read("*a"), "between drives, group copy fails: the good one moved, nothing else left")
+check("2\n", io.popen("ls -A " .. work .. "/disk/e"):read("*a"), "between drives, group copy fails: the bad one stays")
+-- sources that can't be deleted (a drive gone read-only): only the first is copied, not the whole group
+os.execute("mkdir -p " .. work .. "/disk/w " .. work .. "/usb/w && cd " .. work .. "/disk/w && echo 1 >1 && echo 2 >2 && chmod 555 .")
+ok = H.apply_moves({ { from = work .. "/disk/w/1", to = work .. "/usb/w/1" }, { from = work .. "/disk/w/2", to = work .. "/usb/w/2" } }, "from", "to")
+check(false, ok, "between drives, read-only source: fails")
+check("1\n", io.popen("ls -A " .. work .. "/usb/w"):read("*a"), "between drives, read-only source: stops at the first")
+os.execute("chmod -R u+w " .. work .. "/usb " .. work .. "/disk && cd " .. work .. "/usb && rm -r g e w ../disk/g ../disk/e ../disk/w")
 os.remove(work .. "/drives")
 -- two bind mounts of one drive that fills up: the same, alone and as a group
 writef(work .. "/binds", "")

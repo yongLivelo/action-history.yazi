@@ -33,7 +33,7 @@ run = "plugin action-history -- --action=create"
 desc = "Create a file or directory (tracked)"
 ```
 
-Needs `setsid` and `findmnt` (util-linux), and `gio` (glib2) for trashing. Optional: `trash-undo` / `trash-redo` on `PATH` (from [yongLivelo/dotfiles](https://github.com/yongLivelo/dotfiles), `.local/bin`), which `u` and `U` fall back to when the history is empty (see below).
+Needs `setsid` and `findmnt` (util-linux), and `gio` (glib2) for trashing. Optional: `trash-undo` on `PATH` (from [yongLivelo/dotfiles](https://github.com/yongLivelo/dotfiles), `.local/bin`), which `u` falls back to when the history is empty (see below).
 
 ## Behaviour
 
@@ -41,7 +41,7 @@ Needs `setsid` and `findmnt` (util-linux), and `gio` (glib2) for trashing. Optio
 - Quitting Yazi in the middle of an undo or redo keeps its entry: the same key does the rest next time. If the terminal closes, a file being moved is still moved whole; if nothing else was left to move, the next press only drops the entry ("no longer exist").
 - If the drive fills up while an undo or redo copies a file to it, the part copied is removed and the file stays where it was: free some space and press the same key again.
 - Yazi reports a big trash, paste, move or delete in groups about half a second apart; groups less than 0.7 s apart are undone by one `u`. So two separate actions of one kind that end that close together become one undo, and a paste whose files take longer than that each still needs several.
-- With no history left, `u` runs `trash-undo` (restores the last trashed batch, also from outside Yazi), and `U` can redo that. Not while `U` can still redo a create or a paste: the newest files in the trash may be the ones that undo put there, so `u` then says "Nothing to undo". `U` with nothing to redo does nothing.
+- With no history left, `u` runs `trash-undo` (restores the last trashed batch, also from outside Yazi), and `U` trashes those same files again (not if one of their names holds a line break). Not while `U` can still redo a create or a paste: the newest files in the trash may be the ones that undo put there, so `u` then says "Nothing to undo". `U` with nothing to redo does nothing.
 - A permanent delete (`D`) can't be undone: `u` says so once and moves on to older entries. So does an entry whose files are gone since (a created file you deleted, a trashed one you emptied from the trash), so it never blocks older ones.
 - A forced paste (`P`) of a folder onto one of the same name merges the two, and Yazi doesn't report that. `u` leaves the whole paste alone, and drops its entry, when a pasted folder holds a name the source folder doesn't have (also a file added since) or when that source is gone or remote: trash it by hand if you want it gone. After a forced cut and paste nothing is left to compare with: `u` moves the whole folder back, with the files it held before.
 - A forced cut and paste of two files with the same name (from two folders) leaves only one of them, and nothing tells which. `u` leaves that file where it is ("gone since") and moves the others back.
