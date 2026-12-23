@@ -1338,5 +1338,33 @@ check("F", readf(md .. "/f"), "folder paste, source gone: stays")
 paste(work .. "/mg/nowhere", md .. "/f")
 check(nil, readf(md .. "/f"), "file paste, source gone: undone")
 
+-- 28) a cut whose original yazi couldn't delete is a copy: u trashes it and leaves the original, a file that did
+-- move goes back, and neither blocks the older entry
+local cut = work .. "/cut/"
+os.execute("mkdir -p " .. cut .. "a " .. cut .. "b && ln -s nowhere " .. cut .. "a/link")
+writef(cut .. "new", "R")
+for _, f in ipairs({ "a/kept", "b/kept", "b/link", "b/moved" }) do writef(cut .. f, f) end
+local function cut_items(...)
+  local items = {}
+  for i, n in ipairs({ ... }) do items[i] = { from = Url(cut .. "a/" .. n), to = Url(cut .. "b/" .. n) } end
+  return { items = items }
+end
+fresh_state({ { kind = "rename", items = { { from = cut .. "old", to = cut .. "new" } } } }, {})
+subs.move(cut_items("kept", "link", "moved"))
+M:undo()
+check("b/moved", readf(cut .. "a/moved"), "cut, original kept: the moved file is back")
+M:undo()
+check("a/kept", readf(cut .. "a/kept"), "cut, original kept: the original stays")
+check("", io.popen("ls -A " .. cut .. "b"):read("*a"), "cut, original kept: the copies are gone, also of a dangling link")
+M:undo()
+check("R", readf(cut .. "old"), "cut, original kept: the older entry is undone next")
+-- a forced cut and paste of a file onto itself, through a symlinked folder: the "copy" is the only one
+os.execute("ln -s a " .. cut .. "alias")
+fresh_state({}, {})
+subs.move({ items = { { from = Url(cut .. "alias/kept"), to = Url(cut .. "a/kept") } } })
+M:undo()
+check("a/kept", readf(cut .. "a/kept"), "cut and paste onto itself: the file stays")
+check(0, #H.load_state(), "cut and paste onto itself: dropped, so it doesn't block older entries")
+
 os.execute("rm -rf " .. work)
 if fails == 0 then print("ok: yazi action-history") else os.exit(1) end

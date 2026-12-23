@@ -821,9 +821,22 @@ end
 -- A forced paste (`paste --force`) merges a folder into one of the same name, and yazi reports only that folder:
 -- trashing it would take the files it held before too. Returns an error if a pasted folder holds a name its
 -- source doesn't have. A source that is gone or remote ("") can't tell, so that is an error too.
+-- So is a file pasted onto itself through a symlinked folder: trashing the "copy" would take the only one.
 local function check_merged(entry)
+	local same_dir = {} -- one stat per pair of folders, not per file
 	for i, from in ipairs(entry.from or {}) do
 		local to = entry.paths[i]
+		local from_dir, from_name = from:match("^(.*/)([^/]+)$")
+		local to_dir, to_name = to:match("^(.*/)([^/]+)$")
+		if from_name and from_name == to_name then
+			local key = from_dir .. "\0" .. to_dir
+			if same_dir[key] == nil then
+				same_dir[key] = same_file(from_dir, to_dir)
+			end
+			if same_dir[key] then
+				return "Not undone: " .. to .. " was pasted onto itself"
+			end
+		end
 		local cha = fs.cha(Url(to))
 		if cha and cha.is_dir then
 			local ok, names = run_cmd("find", { to, "-mindepth", "1", "-printf", "%P\\0" })
@@ -1201,6 +1214,13 @@ local function redo_entry(entry, half_done)
 	return false, "Nothing to redo for " .. tostring(entry.kind)
 end
 
+-- Is there a file at `path`? For event handlers, where fs.cha can't run: renaming a path to itself changes nothing
+-- and fails with 2 (ENOENT) only if it is gone. Not io.open: it follows symlinks and waits forever on a pipe
+local function still_there(path)
+	local _, _, code = os.rename(path, path)
+	return code ~= 2
+end
+
 local M = {}
 
 function M:setup()
@@ -1217,12 +1237,20 @@ function M:setup()
 	ps.sub("move", function(body)
 		local items = body and body.items
 		if items and #items > 0 then
-			local list = {}
+			local list, copies, sources = {}, {}, {}
 			for _, it in ipairs(items) do
 				local from, to = path_of(it.from), path_of(it.to)
-				if from and to then
+				-- yazi copied it to another drive but couldn't delete the original: a paste, not a move
+				-- (without its target it was moved on since, and a new file may have its old name)
+				if from and to and still_there(from) and still_there(to) then
+					table.insert(copies, to)
+					table.insert(sources, from)
+				elseif from and to then
 					table.insert(list, { from = from, to = to })
 				end
+			end
+			if #copies > 0 then
+				push_report(self, { kind = "paste", paths = copies, from = sources })
 			end
 			table.sort(list, function(a, b)
 				return a.from < b.from
