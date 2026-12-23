@@ -399,6 +399,15 @@ check("OLD", readf(d2), "overwrite undo of two: originals back")
 check(1, runs("gio", function() H.redo_entry(two) end), "overwrite redo of two: one gio")
 check("NEW", readf(d2), "overwrite redo of two: copies back")
 
+-- redo of an overwriting paste whose trash step fails: the original gets its name back
+writef(work .. "/ow/keep", "KEEP")
+gio_refuses, fake.stat = true, { stderr = "no", code = 1 } -- gio fails, and so does the drive's own trash
+ok = H.redo_entry({ kind = "paste", paths = { work .. "/ow/keep" }, replaced = {
+  { path = work .. "/ow/keep", backup = work .. "/ow/keep.yazi-overwrite-bak" } } })
+gio_refuses, fake.stat = false, nil
+check(false, ok, "overwrite redo, trash fails: says so")
+check("KEEP", readf(work .. "/ow/keep"), "overwrite redo, trash fails: the original keeps its name")
+
 -- 12) a drive gio won't trash on (/tmp): undo trashes into the drive's own .Trash-<uid>, as yazi's `d`
 -- does there, and restores from it; a failure there must not block the older entries
 local drive = work .. "/drive"
@@ -442,7 +451,7 @@ ok = H.undo_entry({ kind = "trash", paths = many })
 check(true, ok, "drive trash: undo of three files works")
 local stats = 0
 for _, c in ipairs(calls) do stats = stats + (c == "stat" and 1 or 0) end
-check(1, stats, "drive trash: one stat for three files in one folder")
+check(2, stats, "drive trash: two stats for three files in one folder: to find the trash, and to move them together")
 -- redo of an overwriting paste there: the original goes to the drive's trash, not left renamed beside it
 local odest, obak = drive .. "/ow.txt", drive .. "/ow.txt.yazi-overwrite-bak"
 writef(odest, "OLD") -- as undo left it: original in place, the pasted copy in the drive's trash
@@ -877,8 +886,17 @@ _G.Command = function(p)
   return quit_cmd("timeout"):arg({ "-s", "KILL", "0.3", p })
 end
 H.undo_entry({ kind = "move", items = { { from = work .. "/late/small", to = work .. "/late/big" } } })
+-- ...and so must one mv of several files
+local slow = {}
+for i = 1, 2 do
+  slow[i] = { from = work .. "/late/g" .. i, to = work .. "/late/moved/g" .. i }
+  os.execute("mkdir -p " .. work .. "/late/moved")
+  writef(slow[i].to, "G")
+end
+H.undo_entry({ kind = "move", items = slow })
 _G.Command = quit_cmd
 os.remove(work .. "/slow")
+for _, it in ipairs(slow) do check("G", readf(it.from), "terminal closed mid-move of two: finished " .. it.from) end
 check("BIG", readf(work .. "/late/small"), "terminal closed mid-move: the move still finishes")
 
 -- 22) a file trashed a second before its folder, in one event: the folder comes back first, or the file's
@@ -925,7 +943,49 @@ os.remove(work .. "/noacl")
 check(1, moved, "between drives, no ACLs there: moved")
 check("NEW", readf(work .. "/usb/f"), "between drives, no ACLs there: whole")
 check(false, exists(work .. "/disk/f"), "between drives, no ACLs there: the source is gone")
+-- a folder with a read-only folder in it (rm alone can't empty that): no second copy left to block every u
+os.execute("cd " .. work .. "/disk && mkdir -p d/ro && echo RO >d/ro/f && chmod 555 d/ro")
+ok = H.undo_entry({ kind = "move", items = { { from = work .. "/usb/d", to = work .. "/disk/d" } } })
+check(true, ok, "between drives, read-only folder: undo works")
+check("RO\n", readf(work .. "/usb/d/ro/f"), "between drives, read-only folder: moved whole")
+check(false, exists(work .. "/disk/d"), "between drives, read-only folder: the source is gone")
+os.execute("chmod -R u+w " .. work .. "/usb " .. work .. "/disk")
+-- two files that could share one mv: copied one by one between drives
+writef(work .. "/disk/m1", "M1")
+writef(work .. "/disk/m2", "M2")
+local function setsids(fn)
+  local real, n = _G.Command, 0
+  _G.Command = function(p) if p == "setsid" then n = n + 1 end return real(p) end
+  fn()
+  _G.Command = real
+  return n
+end
+check(2, setsids(function()
+  ok = H.apply_moves({ { from = work .. "/disk/m1", to = work .. "/usb/m1" }, { from = work .. "/disk/m2", to = work .. "/usb/m2" } }, "from", "to")
+end), "between drives, two files: one copy each")
+check(true, ok, "between drives, two files: works")
+check("M1M2", (readf(work .. "/usb/m1") or "") .. (readf(work .. "/usb/m2") or ""), "between drives, two files: both moved")
 os.remove(work .. "/drives")
+
+-- 23b) files that keep their name and folder pair share one mv, with move_path's guarantees
+os.execute("mkdir -p " .. work .. "/many/to")
+local group = {}
+for i, n in ipairs({ "a b", "-n", "late", "z" }) do
+  group[i] = { from = work .. "/many/from/" .. n, to = work .. "/many/to/" .. n }
+  writef(group[i].to, n)
+end
+-- a folder that appears at "late" after the checks: nothing goes into it, and the undo says so
+os.execute("mkdir -p " .. work .. "/many/from/late")
+fs.cha = function(url) if tostring(url.path or url) == group[3].from then return nil end return real_cha(url) end
+check(1, setsids(function() ok, moved = H.undo_entry({ kind = "move", items = group }) end), "grouped move: one mv")
+fs.cha = real_cha
+check("Target already exists: " .. group[3].from, moved, "grouped move, target appeared: says which")
+check("late", readf(group[3].to), "grouped move, target appeared: source kept")
+check("", io.popen("ls -A " .. work .. "/many/from/late"):read("*a"), "grouped move, target appeared: not moved into it")
+os.execute("rmdir " .. work .. "/many/from/late")
+ok, moved = H.undo_entry({ kind = "move", items = group })
+check(true, ok, "grouped move: a retry moves the rest")
+for _, it in ipairs(group) do check(it.to:match("[^/]+$"), readf(it.from), "grouped move: back: " .. it.from) end
 
 -- 24) yazi reports one big trash, paste or move in groups half a second apart: one u undoes them all
 os.execute("mkdir -p " .. work .. "/grp")

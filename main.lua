@@ -371,17 +371,17 @@ if [ "${drives%%
 	exec mv -n -T -- "$from" "$to"
 fi
 tmp=$(mktemp -u -- "${to%/*}/.ahcopy.XXXXXX") || exit 1
-drop() { find "$tmp" -type d -exec chmod u+w {} + 2>/dev/null; rm -rf -- "$tmp"; }
+drop() { find "$1" -type d -exec chmod u+w {} + 2>/dev/null; rm -rf -- "$1"; }
 err=$(LC_ALL=C cp -a -T -- "$from" "$tmp" 2>&1)
 code=$?
 if [ "$code" -gt 1 ] || { [ "$code" = 1 ] && printf '%s\n' "$err" | grep -Eqv '^cp: (preserving|failed to preserve) '; }; then
 	printf %s "$err" >&2
-	drop
+	drop "$tmp"
 	exit 1
 fi
 mv -n -T -- "$tmp" "$to"
-if [ -e "$tmp" ] || [ -L "$tmp" ]; then drop; exit 0; fi
-rm -rf -- "$from"]]
+if [ -e "$tmp" ] || [ -L "$tmp" ]; then drop "$tmp"; exit 0; fi
+drop "$from"]]
 
 local function move_path(from, to)
 	if not path_exists(from) then
@@ -409,13 +409,67 @@ local function tmp_name(path)
 	return path .. ".ahswap"
 end
 
+-- `stat` prints the same for both paths
+local function same_stat(format, a, b)
+	local ok, out = run_cmd("stat", { "-c", format, "--", a, b })
+	local x, y = out:match("^(.*)\n(.*)$")
+	return ok and x ~= nil and x == y
+end
+
+-- Move each { from =, to = } of a list in order, up to the first error; moved(it) runs after each one moved.
+-- move_path starts four programs per file, so neighbours that keep their name and go from one folder to another
+-- on the same drive share one mv. As in move_path, -n -t never replaces a file or enters a folder that appeared
+-- at the target, and setsid lets it finish when the terminal closes.
+local function move_all(list, moved)
+	local i = 1
+	while i <= #list do
+		local from_dir, to_dir = list[i].from:match("^.*/"), list[i].to:match("^.*/")
+		local group = {}
+		-- 200: fits one command line even with the longest paths
+		for j = i, math.min(i + 199, #list) do
+			local from, to = list[j].from, list[j].to
+			local name = from:match("[^/]+$")
+			if from ~= from_dir .. name or to ~= to_dir .. name or not path_exists(from) or path_exists(to) then
+				break
+			end
+			group[#group + 1] = from
+		end
+		local together = false
+		if #group > 1 then
+			fs.create("dir_all", Url(to_dir))
+			together = same_stat("%d %m", from_dir, to_dir) -- as MOVE decides it
+		end
+		local ok, err
+		if together then
+			ok, err = run_cmd("setsid", { "-f", "-w", "mv", "-n", "-t", to_dir, "--", table.unpack(group) })
+		end
+		for j = i, i + math.max(#group, 1) - 1 do
+			local it = list[j]
+			if not together then
+				ok, err = move_path(it.from, it.to)
+				if not ok then
+					return false, err
+				end
+				moved(it)
+			elseif not path_exists(it.from) then
+				moved(it)
+			elseif ok then
+				ok, err = false, "Target already exists: " .. it.to
+			end
+		end
+		if not ok then
+			return false, err
+		end
+		i = i + math.max(#group, 1)
+	end
+	return true
+end
+
 -- two names of one file (device and inode match)
 -- shortcut: two hard links pass too, and the move then stops at the temp name; fine unless a renamed
 -- file gets a hard link at its old name before the undo
 local function same_file(a, b)
-	local ok, ids = run_cmd("stat", { "-c", "%d:%i", "--", a, b })
-	local x, y = ids:match("^(%S+)\n(%S+)$")
-	return ok and x ~= nil and x == y
+	return same_stat("%d:%i", a, b)
 end
 
 local function plan_moves(items, from_key, to_key)
@@ -555,14 +609,13 @@ local function apply_moves(items, from_key, to_key)
 		return false, GONE
 	end
 	local moved = 0
-	for _, it in ipairs(plan) do
-		local ok, move_err = move_path(it.from, it.to)
-		if not ok then
-			return false, move_err
-		end
+	local ok, move_err = move_all(plan, function(it)
 		if not it.is_tmp then
 			moved = moved + 1
 		end
+	end)
+	if not ok then
+		return false, move_err
 	end
 	return true, moved, missing
 end
@@ -738,23 +791,22 @@ local function restore_paths_from_trash(paths, before)
 				-- keep looking: an older matching entry may still have the payload
 			else
 				seen[m.orig] = true
-				moves[#moves + 1] = m
+				moves[#moves + 1] = { from = m.file, to = m.orig, info = m.info }
 			end
 		end
 	end
 
 	-- a folder before the files trashed out of it: restoring such a file first would make a new folder in the way
 	table.sort(moves, function(a, b)
-		return #a.orig < #b.orig
+		return #a.to < #b.to
 	end)
 	local restored = 0
-	for _, m in ipairs(moves) do
-		local ok_mv, move_err = move_path(m.file, m.orig)
-		if not ok_mv then
-			return false, move_err
-		end
+	local ok_mv, move_err = move_all(moves, function(m)
 		os.remove(m.info)
 		restored = restored + 1
+	end)
+	if not ok_mv then
+		return false, move_err
 	end
 
 	-- idempotent: path already present means this restore already happened. Paths gone from the trash
@@ -971,11 +1023,12 @@ local function redo_entry(entry, half_done)
 		end
 		if ok then
 			ok, restored, missing = restore_paths_from_trash(entry.paths, entry.at)
-			-- the copies can't come back: put the originals back too, or they stay in the trash
-			if not ok then
-				put_back_replaced(entry.replaced)
-				entry.half = nil
-			end
+		end
+		-- the originals can't be trashed or the copies can't come back: put the originals back, or they stay
+		-- in the trash or under their backup name
+		if not ok then
+			put_back_replaced(entry.replaced)
+			entry.half = nil
 		end
 		if ok then
 			local note = gone_note(missing, "no longer in the trash")
