@@ -147,6 +147,20 @@ local function read_state_file()
 	return s
 end
 
+-- Is the history file's text no longer `seen`? The size is looked at once more after the read, which takes
+-- about 1 ms for a history of 10,000 files: long enough for another window to save meanwhile
+local function changed_since(seen)
+	if read_state_file() ~= seen then
+		return true
+	end
+	local f = io.open(state_file(), "r")
+	local size = f and f:seek("end") or 0
+	if f then
+		f:close()
+	end
+	return size ~= #seen
+end
+
 local function load_state(raw)
 	local data = json_decode(raw or read_state_file())
 	if type(data) ~= "table" then
@@ -157,7 +171,9 @@ local function load_state(raw)
 	return undo, redo
 end
 
-local function save_state(undo_stack, redo_stack)
+-- seen: the history text these stacks were made from. If another window wrote the file since, nothing is
+-- saved and the second result is true
+local function save_state(undo_stack, redo_stack, seen)
 	local path = state_file()
 	-- a temp file per save: two windows saving at once must not write into the same one
 	local tmp = ("%s.tmp.%d.%d"):format(path, os.time(), math.random(1, 2 ^ 30))
@@ -173,10 +189,15 @@ local function save_state(undo_stack, redo_stack)
 	local text = json_encode({ undo = undo_stack or {}, redo = redo_stack or {} })
 	-- a short write (full disk) must not replace the history with a cut-off file
 	local written = f:write(text)
-	if f:close() and written and os.rename(tmp, path) then
+	written = f:close() and written
+	-- shortcut: a write in the few microseconds between this check and the rename is still lost; needs a file lock,
+	-- which plain Lua doesn't have
+	local stale = written and seen and changed_since(seen)
+	if written and not stale and os.rename(tmp, path) then
 		return text
 	end
 	os.remove(tmp)
+	return nil, stale
 end
 
 -- Read the history file before every change: each yazi window writes the whole file, so a copy
@@ -200,12 +221,20 @@ local function notify(level, msg)
 	})
 end
 
--- write this window's stacks and remember the text, so its next change needn't parse it again
-local function commit(state)
-	state._raw = save_state(state._undo_stack, state._redo_stack)
+-- Every change to the history goes through here: fn(state) changes the stacks, then they are saved. If another
+-- window saved meanwhile, its history is read and fn runs again on that, so fn must be safe to run twice.
+-- Remembers the text written, so this window's next change needn't parse it again. Returns what fn returns.
+local function change(state, fn)
+	local result, stale
+	repeat
+		ensure_state(state)
+		result = fn(state)
+		state._raw, stale = save_state(state._undo_stack, state._redo_stack, state._raw)
+	until not stale
 	if not state._raw then
 		notify("error", "Could not save undo history: " .. state_file())
 	end
+	return result
 end
 
 -- add an entry on top of a stack, keeping MAX_HISTORY
@@ -218,10 +247,10 @@ end
 
 -- a new action: nothing is left to redo
 local function push_undo(state, entry)
-	ensure_state(state)
-	state._redo_stack = {}
-	add(state._undo_stack, entry)
-	commit(state)
+	change(state, function()
+		state._redo_stack = {}
+		add(state._undo_stack, entry)
+	end)
 end
 
 -- A trash, paste, move or delete reported by yazi, which reports a big one in groups about 0.5 s apart: a
@@ -231,29 +260,31 @@ end
 -- shortcut: two actions of one kind that end within 0.7 s become one undo, and a file that takes longer than
 -- that splits its action in two; fine until yazi's events say which action they belong to
 local function push_report(state, entry)
-	ensure_state(state)
-	local last, now = state._undo_stack[#state._undo_stack], ya.time()
-	local joins = last and last == state._reported and last.kind == entry.kind and not last.try_at
-	if joins and now - state._reported_at < 0.7 then
-		for _, key in ipairs({ "items", "paths", "from" }) do
-			for _, it in ipairs(entry[key] or {}) do
-				table.insert(last[key], it)
+	local now = ya.time()
+	change(state, function()
+		local last = state._undo_stack[#state._undo_stack]
+		local joins = last and last == state._reported and last.kind == entry.kind and not last.try_at
+		if joins and now - state._reported_at < 0.7 then
+			for _, key in ipairs({ "items", "paths", "from" }) do
+				for _, it in ipairs(entry[key] or {}) do
+					table.insert(last[key], it)
+				end
 			end
+		else
+			state._redo_stack = {}
+			add(state._undo_stack, entry)
+			state._reported = entry
 		end
-		commit(state)
-	else
-		push_undo(state, entry)
-		state._reported = entry
-	end
+	end)
 	state._reported_at = now
 end
 
 local push_undo_sync = ya.sync(push_undo)
 
 local push_redo_sync = ya.sync(function(state, entry)
-	ensure_state(state)
-	add(state._redo_stack, entry)
-	commit(state)
+	change(state, function()
+		add(state._redo_stack, entry)
+	end)
 end)
 
 -- The newest entry of a stack ("_undo_stack" or "_redo_stack") as JSON text, or nil. It stays in the
@@ -261,35 +292,41 @@ end)
 -- try_at: the time of the first try, saved now so that retry knows how old the copies already trashed are.
 local start = ya.sync(function(state, name, now)
 	ensure_state(state)
-	local entry = state[name][#state[name]]
-	if entry then
-		entry.try_at = entry.try_at or now
-		commit(state)
-		return json_encode(entry)
+	if #state[name] == 0 then
+		return nil -- nothing to save
 	end
+	return change(state, function()
+		local entry = state[name][#state[name]]
+		if entry then
+			entry.try_at = entry.try_at or now
+			return json_encode(entry)
+		end
+	end)
 end)
 
 -- End the work on the entry `start` gave as `text`: it moves to the stack `to`, is updated in place when
 -- `to` is its own stack (a retry), or is dropped without one. Found by its text, not taken from the top:
 -- a new action may have been recorded meanwhile.
 local finish = ya.sync(function(state, name, text, to, entry)
-	ensure_state(state)
-	local stack = state[name]
-	for i = #stack, 1, -1 do
-		if json_encode(stack[i]) == text then
-			if to == name then
-				stack[i] = entry
-			else
-				table.remove(stack, i)
-			end
-			break
-		end
-	end
 	if to and to ~= name then
 		entry.try_at, entry.half = nil, nil
-		add(state[to], entry)
 	end
-	commit(state)
+	change(state, function()
+		local stack = state[name]
+		for i = #stack, 1, -1 do
+			if json_encode(stack[i]) == text then
+				if to == name then
+					stack[i] = entry
+				else
+					table.remove(stack, i)
+				end
+				break
+			end
+		end
+		if to and to ~= name then
+			add(state[to], entry)
+		end
+	end)
 end)
 
 -- undoing a create or a paste put its files in the trash, where trash-undo would find them
@@ -417,23 +454,31 @@ local function same_stat(format, a, b)
 	return ok and x ~= nil and x == y
 end
 
+-- from, to, from, to, ...: one mv each, up to the first error
+local MOVE_PAIRS = [[while [ $# -gt 0 ]; do mv -n -T -- "$1" "$2" || exit; shift 2; done]]
+
 -- Move each { from =, to = } of a list in order, up to the first error; moved(it) runs after each one moved.
--- move_path starts four programs per file, so neighbours that keep their name and go from one folder to another
--- on the same drive share one mv. As in move_path, -n -t never replaces a file or enters a folder that appeared
--- at the target, and setsid lets it finish when the terminal closes.
+-- move_path starts four programs per file, so neighbours that go from one folder to another on the same drive (or
+-- stay in one) share a command: one mv when they keep their names, one shell with an mv for each when they don't
+-- (a bulk rename). As in move_path, -n with -t or -T never replaces a file or enters a folder that appeared at the
+-- target, and setsid lets it finish when the terminal closes.
 local function move_all(list, moved)
 	local i = 1
 	while i <= #list do
 		local from_dir, to_dir = list[i].from:match("^.*/"), list[i].to:match("^.*/")
-		local group = {}
+		local renamed = list[i].from:match("[^/]+$") ~= list[i].to:match("[^/]+$")
+		local group, moves = {}, {}
 		-- 200: fits one command line even with the longest paths
 		for j = i, math.min(i + 199, #list) do
 			local from, to = list[j].from, list[j].to
-			local name = from:match("[^/]+$")
-			if from ~= from_dir .. name or to ~= to_dir .. name or not path_exists(from) or path_exists(to) then
+			local name, new_name = from:match("[^/]+$"), to:match("[^/]+$")
+			local fits = from == from_dir .. name and to == to_dir .. new_name and (name ~= new_name) == renamed
+			if not fits or not path_exists(from) or path_exists(to) then
 				break
 			end
 			group[#group + 1] = from
+			moves[#moves + 1] = from
+			moves[#moves + 1] = to
 		end
 		local together = false
 		if #group > 1 then
@@ -441,7 +486,9 @@ local function move_all(list, moved)
 			together = same_stat("%d %m", from_dir, to_dir) -- as MOVE decides it
 		end
 		local ok, err
-		if together then
+		if together and renamed then
+			ok, err = run_cmd("setsid", { "-f", "-w", "sh", "-c", MOVE_PAIRS, "sh", table.unpack(moves) })
+		elseif together then
 			ok, err = run_cmd("setsid", { "-f", "-w", "mv", "-n", "-t", to_dir, "--", table.unpack(group) })
 		end
 		for j = i, i + math.max(#group, 1) - 1 do

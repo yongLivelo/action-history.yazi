@@ -358,6 +358,71 @@ check("one two three", table.concat(recorded, " "), "two windows: every entry ke
 -- a window remembers the text it wrote, so its next change parses nothing (the slow part)
 check(readf(H.state_file()), window_a._raw, "a window's own save needs no re-parse")
 
+-- 10b) another window records between this one's read of the history and its write: both changes are kept.
+-- Every kind of write is tried; the other window writes when this one opens the temp file of its nth save
+local function record_during(nth, fn)
+  local real_open, mine = io.open, _G.plugin_state
+  io.open = function(p, m)
+    if m == "w" and p:find("history.json.tmp", 1, true) then
+      nth = nth - 1
+      if nth == 0 then
+        io.open = real_open
+        record({}, "other")
+        _G.plugin_state = mine
+      end
+    end
+    return real_open(p, m)
+  end
+  fn()
+  io.open = real_open
+end
+local function history()
+  local names = {}
+  for i, stack in ipairs({ H.load_state() }) do
+    names[i] = {}
+    for _, e in ipairs(stack) do table.insert(names[i], ((e.paths[1] or "batch"):match("[^/]+$"))) end
+    names[i] = table.concat(names[i], " ")
+  end
+  return names[1] .. " | " .. names[2]
+end
+local made = { kind = "create", paths = { work .. "/made" } }
+fresh_state({ made })
+record_during(1, function() record(_G.plugin_state, "mine") end)
+check("made other mine | ", history(), "write race: a new action")
+-- ...also when the other window saves while this one reads the file to check it
+fresh_state({ made })
+local reads, own_state, open0 = 0, _G.plugin_state, io.open
+io.open = function(p, m)
+  if m == "r" and p == H.state_file() then reads = reads + 1 end
+  if reads == 3 then -- 1: before the change, 2: the check, 3: its look at the size
+    io.open = open0
+    record({}, "other")
+    _G.plugin_state = own_state
+  end
+  return open0(p, m)
+end
+record(own_state, "mine")
+io.open = open0
+check("made other mine | ", history(), "write race: a save during the check")
+fresh_state({ made })
+M.setup(_G.plugin_state)
+record_during(1, function() subs.trash({ urls = { Url(work .. "/mine") } }) end)
+check("made other mine | ", history(), "write race: a report")
+subs.trash({ urls = { Url(work .. "/mine2") } })
+record_during(1, function() subs.trash({ urls = { Url(work .. "/mine3") } }) end)
+check("made other mine other mine3 | ", history(), "write race: a report that would join the last one")
+check(2, #H.load_state()[3].paths, "write race: the joined group before it is whole, and nothing is in it twice")
+fresh_state({ made })
+record_during(1, function() M:undo() end) -- takes the other window's entry, now the newest (its file is gone: dropped)
+check("made | ", history(), "write race: the start of an undo")
+writef(made.paths[1])
+fresh_state({ made })
+record_during(2, function() M:undo() end)
+check("other | made", history(), "write race: the end of an undo")
+fresh_state({}, {})
+record_during(1, function() M:undo() end)
+check("other | batch", history(), "write race: the redo of a trash-undo")
+
 -- a record of a kind that takes no paths (rename) is refused, not stored to error and vanish on u
 fresh_state({}, {})
 M:entry({ args = { action = "record", kind = "rename", paths = work .. "/x" } })
@@ -856,9 +921,10 @@ check("F", readf(work .. "/late/foo"), "u too many: U still brings it back")
 -- 20) yazi quits halfway through an undo: the entry is still in the history, so u again does the rest.
 -- An error out of Command stands in for the quit
 writef(work .. "/late/n1", "1")
-writef(work .. "/late/n2", "2")
+os.execute("mkdir -p " .. work .. "/late/2") -- its own folder: files of one folder are renamed by one command
+writef(work .. "/late/2/n2", "2")
 local halves = { kind = "rename", items = {
-  { from = work .. "/late/o1", to = work .. "/late/n1" }, { from = work .. "/late/o2", to = work .. "/late/n2" } } }
+  { from = work .. "/late/o1", to = work .. "/late/n1" }, { from = work .. "/late/2/o2", to = work .. "/late/2/n2" } } }
 fresh_state({ halves })
 local quit_cmd, mvs = _G.Command, 0
 _G.Command = function(p)
@@ -870,7 +936,7 @@ check(false, (pcall(M.undo, M)), "quit halfway: the undo is cut off")
 _G.Command, _G.plugin_state = quit_cmd, {}
 M:undo()
 check("1", readf(work .. "/late/o1"), "quit halfway: u again moves the first")
-check("2", readf(work .. "/late/o2"), "quit halfway: u again moves the second")
+check("2", readf(work .. "/late/2/o2"), "quit halfway: u again moves the second")
 -- a new action recorded while an undo runs stays: only the undone entry leaves the undo stack
 M:redo()
 _G.Command = function(p)
@@ -892,7 +958,8 @@ check("string", type(H.load_state()[1].try_at), "quit while trashing: the first 
 -- must not trash the first one's original (undo) or copy (redo), which is back in place already
 local ow = { kind = "paste", paths = {}, replaced = {} }
 for i = 1, 2 do
-  local d = work .. "/late/ow" .. i
+  local d = work .. "/late/ow" .. i .. "/f" -- a folder each: files of one folder come back in one command
+  os.execute("mkdir -p " .. work .. "/late/ow" .. i)
   writef(d .. ".bak", "OLD")
   Command("gio"):arg({ "trash", "--", d .. ".bak" }):output()
   writef(d, "NEW")
@@ -1035,6 +1102,32 @@ ok, moved = H.undo_entry({ kind = "move", items = group })
 check(true, ok, "grouped move: a retry moves the rest")
 for _, it in ipairs(group) do check(it.to:match("[^/]+$"), readf(it.from), "grouped move: back: " .. it.from) end
 
+-- 23c) a bulk rename: the files of one folder share one command, with move_path's guarantees
+os.execute("mkdir -p " .. work .. "/names")
+local names = {}
+for i, n in ipairs({ "a b", "-n", "late", "z'$x" }) do
+  names[i] = { from = work .. "/names/old" .. n, to = work .. "/names/" .. n }
+  writef(names[i].to, n)
+end
+-- a folder that appears at "oldlate" after the checks: nothing goes into it, and the undo says so
+os.execute("mkdir -p " .. names[3].from)
+fs.cha = function(url) if tostring(url.path or url) == names[3].from then return nil end return real_cha(url) end
+check(1, setsids(function() ok, moved = H.undo_entry({ kind = "rename", items = names }) end), "bulk rename undo: one command")
+fs.cha = real_cha
+check(false, ok, "bulk rename undo, target appeared: fails")
+check("late", readf(names[3].to), "bulk rename undo, target appeared: source kept")
+check("", io.popen("ls -A " .. names[3].from):read("*a"), "bulk rename undo, target appeared: not moved into it")
+os.execute("rmdir " .. names[3].from)
+ok = H.undo_entry({ kind = "rename", items = names })
+check(true, ok, "bulk rename undo: a retry moves the rest")
+for _, it in ipairs(names) do check(it.to:match("[^/]+$"), readf(it.from), "bulk rename undo: back: " .. it.from) end
+-- a swap goes through the temp names, all in one command per step
+writef(work .. "/names/s1", "1")
+writef(work .. "/names/s2", "2")
+local swap = { { from = work .. "/names/s1", to = work .. "/names/s2" }, { from = work .. "/names/s2", to = work .. "/names/s1" } }
+check(2, setsids(function() ok = H.redo_entry({ kind = "rename", items = swap }) end), "bulk swap: two commands")
+check("2 1", tostring(readf(work .. "/names/s1")) .. " " .. tostring(readf(work .. "/names/s2")), "bulk swap: swapped")
+
 -- 24) yazi reports one big trash, paste or move in groups half a second apart: one u undoes them all
 os.execute("mkdir -p " .. work .. "/grp")
 local function reset()
@@ -1090,8 +1183,8 @@ check(5, #H.load_state(), "after another window's entry: its own entry")
 
 -- 25) a redo of an overwriting paste that brings one copy back and fails on the other, twice: the copy that is
 -- back is not trashed as an original, the next U brings the other one, and u puts both originals back
-os.execute("mkdir -p " .. work .. "/half")
-local h1, h2 = work .. "/half/a", work .. "/half/bb" -- the shorter path comes back first
+os.execute("mkdir -p " .. work .. "/half/b")
+local h1, h2 = work .. "/half/a", work .. "/half/b/b" -- two folders: two commands, the shorter path first
 for _, d in ipairs({ h1, h2 }) do
   writef(d .. ".bak", "OLD")
   Command("gio"):arg({ "trash", "--", d .. ".bak" }):output()
