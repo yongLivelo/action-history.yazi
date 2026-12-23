@@ -254,6 +254,14 @@ check(false, ok, "duplicate destination fails")
 check("A", readf(work.."/dup/a"), "duplicate destination leaves a")
 check("B", readf(work.."/dup/b"), "duplicate destination leaves b")
 
+-- 5b) undo of a rename whose old name was taken since: refused before anything moves
+writef(work.."/dup/new", "RENAMED")
+writef(work.."/dup/old", "OTHER")
+ok, moved = H.undo_entry({ kind = "rename", items = {{from=work.."/dup/old", to=work.."/dup/new"}} })
+check("Target already exists: " .. work.."/dup/old", moved, "old name taken: undo refused")
+check("RENAMED", readf(work.."/dup/new"), "old name taken: the renamed file keeps its name")
+check("OTHER", readf(work.."/dup/old"), "old name taken: the other file stays")
+
 -- 6) odd file names survive the history file: quotes, backslashes, control bytes, non-UTF-8 bytes
 -- (the reason it has its own JSON code instead of ya.json_encode)
 local odd = { 'a"b', 'c\\d', 'e\nf', 'g\\n', 'h\255\254i', 'tab\tx', 'ctl\1z', '\\"', 'é' }
@@ -438,6 +446,11 @@ writef(drive .. "/.Trash-" .. uidv .. "/files/del.txt", "D")
 writef(drive .. "/.Trash-" .. uidv .. "/info/del.txt.trashinfo", "[Trash Info]\nPath=" .. drive .. "/del.txt\nDeletionDate=2026-01-01T00:00:00\n")
 ok = H.undo_entry({ kind = "trash", paths = { drive .. "/del.txt" } })
 check("D", readf(drive .. "/del.txt"), "drive trash: undo of yazi's trash restores from the drive's trash")
+-- a trash that stores the path relative to the drive's top, as the trash spec wants there
+writef(drive .. "/.Trash-" .. uidv .. "/files/p.txt", "P")
+writef(drive .. "/.Trash-" .. uidv .. "/info/p.txt.trashinfo", "[Trash Info]\nPath=p.txt\nDeletionDate=2026-01-01T00:00:00\n")
+H.undo_entry({ kind = "trash", paths = { drive .. "/p.txt" } })
+check("P", readf(drive .. "/p.txt"), "drive trash: a path relative to the drive's top is restored")
 -- many files from one folder: the drive is looked up once, not once per file
 local many = {}
 for i = 1, 3 do
@@ -557,6 +570,26 @@ M:undo()
 check(true, (notes[1] or ""):find("dropped from history", 1, true) ~= nil, "nothing to move: dropped")
 M:redo()
 check("OTHER", readf(work .. "/stale/report.txt"), "nothing to move: redo leaves the other file alone")
+
+-- 14d) a forced cut and paste put two files of one name on c/f: which one is left is unknown, so undo leaves it,
+-- moves the others back, and an entry of only such files doesn't block the older ones
+os.execute("mkdir -p " .. work .. "/two/a " .. work .. "/two/b " .. work .. "/two/c")
+local two_dir = work .. "/two/"
+writef(two_dir .. "new", "R")
+writef(two_dir .. "c/f", "F")
+writef(two_dir .. "c/g", "G")
+local both = { { from = two_dir .. "a/f", to = two_dir .. "c/f" }, { from = two_dir .. "b/f", to = two_dir .. "c/f" } }
+fresh_state({
+  { kind = "rename", items = { { from = two_dir .. "old", to = two_dir .. "new" } } },
+  { kind = "move", items = both },
+  { kind = "move", items = { both[1], { from = two_dir .. "a/g", to = two_dir .. "c/g" }, both[2] } },
+})
+M:undo()
+check("G", readf(two_dir .. "a/g"), "two files on one name: the other file is back")
+M:undo()
+check("F", readf(two_dir .. "c/f"), "two files on one name: the one left stays")
+M:undo()
+check("R", readf(two_dir .. "old"), "two files on one name: the rename below is undone next")
 
 -- 14b) a bulk rename is recorded and undone; yazi sends it as an Iterator userdata that only
 -- pairs() can read (indexing it fails), faked here with a table that errors on any key
@@ -909,6 +942,21 @@ ok, moved = H.undo_entry({ kind = "trash", at = "2026-12-08T10:00:00", paths = {
 check(true, ok, "file, then its folder trashed: undo works")
 check("FILE", readf(work .. "/tr/foo/foo.txt"), "file, then its folder trashed: file back")
 check("REST", readf(work .. "/tr/foo/rest"), "file, then its folder trashed: the folder's own files back")
+
+-- 22b) a trash from two folders: the files of each go back with one mv, however their name lengths mix
+local two_dirs, mix_trash = {}, work .. "/xdg-data/Trash/"
+os.execute("mkdir -p " .. work .. "/mix/aa " .. work .. "/mix/bb")
+for i = 1, 6 do
+  for _, d in ipairs({ "aa", "bb" }) do
+    local name = d .. ("x"):rep(i)
+    two_dirs[#two_dirs + 1] = work .. "/mix/" .. d .. "/" .. name
+    writef(mix_trash .. "files/" .. name, name)
+    writef(mix_trash .. "info/" .. name .. ".trashinfo", "[Trash Info]\nPath=" .. two_dirs[#two_dirs] .. "\nDeletionDate=2026-01-01T00:00:00\n")
+  end
+end
+check(2, runs("setsid", function() ok = H.undo_entry({ kind = "trash", paths = two_dirs }) end), "trash of two folders: one mv each")
+check(true, ok, "trash of two folders: undone")
+for _, p in ipairs(two_dirs) do check(p:match("[^/]+$"), readf(p), "trash of two folders: file back") end
 
 -- 23) undo of a move between drives onto a full one: no cut-off file is left under the real name, so u
 -- works once there is space

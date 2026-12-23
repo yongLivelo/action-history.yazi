@@ -498,6 +498,14 @@ local function plan_moves(items, from_key, to_key)
 		end
 		return false
 	end
+	-- a forced cut and paste can put two files on one path: which one is left is unknown, so it stays there
+	-- and counts as missing
+	local target, shared = {}, {}
+	for _, it in ipairs(items) do
+		local from, to = it[from_key], it[to_key]
+		shared[from] = shared[from] or (target[from] or to) ~= to
+		target[from] = to
+	end
 	for _, it in ipairs(items) do
 		local from = it[from_key]
 		local to = it[to_key]
@@ -509,7 +517,10 @@ local function plan_moves(items, from_key, to_key)
 			local from_exists = path_exists(from)
 			local to_exists = path_exists(to)
 			local tmp_exists = path_exists(tmp)
-			if from_exists then
+			if shared[from] then
+				missing = missing + 1
+				first_missing = first_missing or from
+			elseif from_exists then
 				-- a real/leftover file at the temp name blocks the swap safely
 				if tmp_exists and to ~= tmp and moved_in(from) then
 					pending[#pending + 1] = { from = from, to = to, tmp = tmp, phase1_done = true }
@@ -542,9 +553,6 @@ local function plan_moves(items, from_key, to_key)
 	-- block real collisions before moving anything
 	local source_set = {}
 	for _, it in ipairs(pending) do
-		if source_set[it.from] then
-			return nil, "Duplicate source: " .. it.from
-		end
 		source_set[it.from] = true
 	end
 	local dest_set = {}
@@ -825,7 +833,15 @@ local function restore_paths_from_trash(paths, before)
 	end
 
 	-- a folder before the files trashed out of it: restoring such a file first would make a new folder in the way
+	-- (its parent's path is the shorter one); files of one folder side by side, so move_all can share an mv
 	table.sort(moves, function(a, b)
+		local dir_a, dir_b = a.to:match("^.*/"), b.to:match("^.*/")
+		if #dir_a ~= #dir_b then
+			return #dir_a < #dir_b
+		end
+		if dir_a ~= dir_b then
+			return dir_a < dir_b
+		end
 		return #a.to < #b.to
 	end)
 	local restored = 0
