@@ -33,7 +33,7 @@ run = "plugin action-history -- --action=create"
 desc = "Create a file or directory (tracked)"
 ```
 
-Needs `setsid` (util-linux) for moves and `gio` (glib2) for trashing. Optional: `trash-undo` / `trash-redo` on `PATH` (from [yongLivelo/dotfiles](https://github.com/yongLivelo/dotfiles), `.local/bin`), which `u` and `U` fall back to when the history is empty (see below).
+Needs `setsid` and `findmnt` (util-linux), and `gio` (glib2) for trashing. Optional: `trash-undo` / `trash-redo` on `PATH` (from [yongLivelo/dotfiles](https://github.com/yongLivelo/dotfiles), `.local/bin`), which `u` and `U` fall back to when the history is empty (see below).
 
 ## Behaviour
 

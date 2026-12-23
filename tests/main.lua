@@ -21,13 +21,16 @@ mvf:write('#!/bin/sh\nfor a; do case $a in --update=*) echo "mv: invalid argumen
 mvf:close()
 -- "full" on: the target drive is full, so a copy (cp, or an mv between drives) stops halfway through a file.
 -- "noacl" on: the target drive can't hold ACLs: cp -a copies everything, says so and exits 1
--- "drives" on: every folder is its own drive, as `stat` tells it
+-- "drives" on: every folder is its own drive, as `stat` tells it; "binds" on: its own bind mount of one drive,
+-- which only `findmnt` tells
 local real_stat = io.popen("command -v stat"):read("*l")
+local real_findmnt = io.popen("command -v findmnt"):read("*l")
 for name, body in pairs({
   cp = '[ -e ' .. work .. '/full ] || { ' .. io.popen("command -v cp"):read("*l") .. ' "$@" || exit; [ ! -e ' .. work .. '/noacl ] || '
     .. '{ echo "cp: preserving permissions for \'x\': Operation not supported" >&2; exit 1; }; exit 0; }\n'
     .. 'for to; do from=$last; last=$to; done; head -c 2 "$from" >"$to"; echo "cp: No space left on device" >&2; exit 1',
   stat = '[ -e ' .. work .. '/drives ] || exec ' .. real_stat .. ' "$@"\nfor dir; do echo "$dir"; done',
+  findmnt = '[ -e ' .. work .. '/binds ] || exec ' .. real_findmnt .. ' "$@"\nfor dir; do :; done; echo "$dir"',
 }) do
   local f = io.open(work .. "/bin/" .. name, "w")
   f:write("#!/bin/sh\n" .. body .. "\n")
@@ -474,10 +477,11 @@ check("NEW", readf(d2), "overwrite redo of two: copies back")
 
 -- redo of an overwriting paste whose trash step fails: the original gets its name back
 writef(work .. "/ow/keep", "KEEP")
-gio_refuses, fake.stat = true, { stderr = "no", code = 1 } -- gio fails, and so does the drive's own trash
+fake.findmnt = { stderr = "no", code = 1 }
+gio_refuses, fake.stat = true, fake.findmnt -- gio fails, and so does the drive's own trash
 ok = H.redo_entry({ kind = "paste", paths = { work .. "/ow/keep" }, replaced = {
   { path = work .. "/ow/keep", backup = work .. "/ow/keep.yazi-overwrite-bak" } } })
-gio_refuses, fake.stat = false, nil
+gio_refuses, fake.stat, fake.findmnt = false, nil, nil
 check(false, ok, "overwrite redo, trash fails: says so")
 check("KEEP", readf(work .. "/ow/keep"), "overwrite redo, trash fails: the original keeps its name")
 
@@ -485,7 +489,7 @@ check("KEEP", readf(work .. "/ow/keep"), "overwrite redo, trash fails: the origi
 -- does there, and restores from it; a failure there must not block the older entries
 local drive = work .. "/drive"
 os.execute("mkdir -p " .. drive)
-fake.stat = drive -- stands in for the drive's top, so the real /tmp trash is never touched
+fake.stat, fake.findmnt = drive, drive -- stands in for the drive's top, so the real /tmp trash is never touched
 gio_refuses = true
 local uidv = io.popen("id -u"):read("*l")
 writef(drive .. "/made.txt", "M")
@@ -527,9 +531,7 @@ end
 calls = {}
 ok = H.undo_entry({ kind = "trash", paths = many })
 check(true, ok, "drive trash: undo of three files works")
-local stats = 0
-for _, c in ipairs(calls) do stats = stats + (c == "stat" and 1 or 0) end
-check(2, stats, "drive trash: two stats for three files in one folder: to find the trash, and to move them together")
+check("findmnt stat", table.concat(calls, " "), "drive trash: one lookup for three files in one folder")
 -- redo of an overwriting paste there: the original goes to the drive's trash, not left renamed beside it
 local odest, obak = drive .. "/ow.txt", drive .. "/ow.txt.yazi-overwrite-bak"
 writef(odest, "OLD") -- as undo left it: original in place, the pasted copy in the drive's trash
@@ -553,7 +555,25 @@ writef(drive .. "/viastat.txt", "S")
 H.undo_entry({ kind = "create", paths = { drive .. "/viastat.txt" } })
 _G.Command = cmd0
 check(true, (stat_args or ""):find("-L", 1, true) ~= nil, "drive trash: the drive of a symlinked folder is its target's")
-fake.stat, gio_refuses = nil, false
+-- a bind mount of the same drive: `stat` names the drive's top, where the user can't write; only `findmnt` knows
+-- the mount (it writes odd bytes as \xNN)
+os.execute("mkdir -p '" .. drive .. "/bind é'")
+fake.stat, fake.findmnt = "/proc", drive .. "/bind \\xc3\\xa9"
+local bound = drive .. "/bind é/b.txt"
+writef(bound, "B")
+ok = H.undo_entry({ kind = "create", paths = { bound } })
+check(true, ok, "bind mount: undo of a create works")
+check("B", readf(drive .. "/bind é/.Trash-" .. uidv .. "/files/b.txt"), "bind mount: file in that mount's trash")
+H.undo_entry({ kind = "trash", paths = { bound } })
+check("B", readf(bound), "bind mount: undo of a trash finds it there")
+-- a btrfs subvolume, the other way round: its own top for `stat` (and gio), not a mount for `findmnt`
+fake.stat, fake.findmnt = drive, "/proc"
+writef(drive .. "/sub.txt", "S")
+ok = H.undo_entry({ kind = "create", paths = { drive .. "/sub.txt" } })
+check("S", readf(drive .. "/.Trash-" .. uidv .. "/files/sub.txt"), "subvolume: file in its own trash")
+H.undo_entry({ kind = "trash", paths = { drive .. "/sub.txt" } })
+check("S", readf(drive .. "/sub.txt"), "subvolume: undo of a trash finds it there")
+fake.stat, fake.findmnt, gio_refuses = nil, nil, false
 
 -- a short write (full disk) keeps the history file as it was
 local hist = work .. "/xdg-state/yazi-action-history/history.json"
@@ -1081,6 +1101,21 @@ end), "between drives, two files: one copy each")
 check(true, ok, "between drives, two files: works")
 check("M1M2", (readf(work .. "/usb/m1") or "") .. (readf(work .. "/usb/m2") or ""), "between drives, two files: both moved")
 os.remove(work .. "/drives")
+-- two bind mounts of one drive that fills up: the same, alone and as a group
+writef(work .. "/binds", "")
+writef(work .. "/full", "")
+local bind_items = { { from = work .. "/usb/m1", to = work .. "/disk/m1" }, { from = work .. "/usb/m2", to = work .. "/disk/m2" } }
+for _, items in ipairs({ { bind_items[1] }, bind_items }) do
+  ok = H.apply_moves(items, "from", "to")
+  check(false, ok, "between bind mounts, full: fails, files: " .. #items)
+  check("", io.popen("ls -A " .. work .. "/disk"):read("*a"), "between bind mounts, full: no cut-off file, files: " .. #items)
+  check("M1M2", readf(work .. "/usb/m1") .. readf(work .. "/usb/m2"), "between bind mounts, full: sources kept, files: " .. #items)
+  os.execute("rm -f " .. work .. "/disk/*") -- so the group is tried even when the first try left a file
+end
+os.remove(work .. "/full")
+ok = H.apply_moves(bind_items, "from", "to")
+check(true, ok, "between bind mounts: works once there is space")
+os.remove(work .. "/binds")
 
 -- 23b) files that keep their name and folder pair share one mv, with move_path's guarantees
 os.execute("mkdir -p " .. work .. "/many/to")

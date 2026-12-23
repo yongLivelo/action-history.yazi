@@ -394,18 +394,22 @@ local function path_exists(path)
 	return fs.cha(Url(path)) ~= nil
 end
 
+-- Can mv rename from folder $1 to folder $2? findmnt too: between bind mounts of one drive mv copies, and `stat`
+-- can't tell those apart
+local SAME_MOUNT = [[same_mount() {
+	[ "$(stat -c '%d %m' -- "$1")" = "$(stat -c '%d %m' -- "$2")" ] &&
+		[ "$(findmnt -nfo TARGET -T "$1" 2>/dev/null)" = "$(findmnt -nfo TARGET -T "$2" 2>/dev/null)" ]
+}
+]]
+
 -- Between two drives mv copies, and a full drive leaves a cut-off file under the real name: copy to a temp
 -- name beside the target instead, and delete the source only once that copy has the real name.
--- %m too: a bind mount of the same drive also needs a copy. A temp name still there after mv -n means a file
--- appeared at the target: the source stays, which move_path reports
+-- A temp name still there after mv -n means a file appeared at the target: the source stays, which move_path reports
 -- cp -a exits 1 when the drive can't hold an ACL, a date or an owner, where mv only warned: with no other
 -- error the files are copied whole, so go on (LC_ALL=C: the check reads its messages)
 -- find: rm can't empty a read-only folder
-local MOVE = [[from=$1; to=$2
-drives=$(stat -c '%d %m' -- "${from%/*}/" "${to%/*}/")
-if [ "${drives%%
-*}" = "${drives#*
-}" ]; then
+local MOVE = SAME_MOUNT .. [[from=$1; to=$2
+if same_mount "${from%/*}/" "${to%/*}/"; then
 	exec mv -n -T -- "$from" "$to"
 fi
 tmp=$(mktemp -u -- "${to%/*}/.ahcopy.XXXXXX") || exit 1
@@ -447,13 +451,6 @@ local function tmp_name(path)
 	return path .. ".ahswap"
 end
 
--- `stat` prints the same for both paths
-local function same_stat(format, a, b)
-	local ok, out = run_cmd("stat", { "-c", format, "--", a, b })
-	local x, y = out:match("^(.*)\n(.*)$")
-	return ok and x ~= nil and x == y
-end
-
 -- from, to, from, to, ...: one mv each, up to the first error
 local MOVE_PAIRS = [[while [ $# -gt 0 ]; do mv -n -T -- "$1" "$2" || exit; shift 2; done]]
 
@@ -483,7 +480,7 @@ local function move_all(list, moved)
 		local together = false
 		if #group > 1 then
 			fs.create("dir_all", Url(to_dir))
-			together = same_stat("%d %m", from_dir, to_dir) -- as MOVE decides it
+			together = run_cmd("sh", { "-c", SAME_MOUNT .. 'same_mount "$1" "$2"', "sh", from_dir, to_dir }) -- as MOVE decides it
 		end
 		local ok, err
 		if together and renamed then
@@ -517,7 +514,9 @@ end
 -- shortcut: two hard links pass too, and the move then stops at the temp name; fine unless a renamed
 -- file gets a hard link at its old name before the undo
 local function same_file(a, b)
-	return same_stat("%d:%i", a, b)
+	local ok, out = run_cmd("stat", { "-c", "%d:%i", "--", a, b })
+	local x, y = out:match("^(.*)\n(.*)$")
+	return ok and x ~= nil and x == y
 end
 
 local function plan_moves(items, from_key, to_key)
@@ -703,30 +702,44 @@ local function user_id()
 	return uid
 end
 
--- the top of the drive a path is on (from its nearest folder that still exists; -L: a folder reached
--- through a symlink is on its target's drive, where the restore looks for it)
-local function mount_top(path)
+-- the tops a path's drive can have (from its nearest folder that still exists; -L: a folder reached
+-- through a symlink is on its target's drive, where the restore looks for it). findmnt first: in a bind mount
+-- `stat` names the top of the drive behind it. `stat` too: gio uses the top of a btrfs subvolume, which is no mount
+local function mount_tops(path)
 	local dir = path:match("^(.*)/[^/]*$")
 	while dir and dir ~= "" and not path_exists(dir) do
 		dir = dir:match("^(.*)/[^/]*$")
 	end
-	local ok, top = run_cmd("stat", { "-L", "-c", "%m", "--", (dir and dir ~= "") and dir or "/" })
-	return ok and top or nil
+	dir = (dir and dir ~= "") and dir or "/"
+	local tops = {}
+	local ok, top = run_cmd("findmnt", { "-nfo", "TARGET", "-T", dir })
+	if ok then
+		-- it writes control and non-ASCII bytes (by locale) as \xNN
+		tops[1] = top:gsub("\\x(%x%x)", function(hex)
+			return string.char(tonumber(hex, 16))
+		end)
+	end
+	ok, top = run_cmd("stat", { "-L", "-c", "%m", "--", dir })
+	if ok and top ~= tops[1] then
+		tops[#tops + 1] = top
+	end
+	return tops
 end
 
 -- Where a trashed copy of these paths can be: the home trash, and the trash at the top of each path's
 -- drive (`.Trash/<uid>`, `.Trash-<uid>`), which yazi's own trash uses on drives like /tmp.
 local function trash_dirs(paths)
 	local info, files = trash_info_dir()
-	local dirs, seen, tops = { { info = info, files = files } }, {}, {}
+	local dirs, seen, looked_up = { { info = info, files = files } }, {}, {}
 	for _, p in ipairs(paths) do
-		-- one `stat` per folder, not per file: a big trash undo would start thousands
+		-- one lookup per folder, not per file: a big trash undo would start thousands
 		local parent = p:match("^(.*)/") or ""
-		if tops[parent] == nil then
-			tops[parent] = mount_top(p) or false
+		local tops = {}
+		if not looked_up[parent] and user_id() ~= "" then
+			looked_up[parent] = true
+			tops = mount_tops(p)
 		end
-		local top = tops[parent]
-		if top and user_id() ~= "" then
+		for _, top in ipairs(tops) do
 			local root = top == "/" and "" or top
 			for _, base in ipairs({ root .. "/.Trash/" .. user_id(), root .. "/.Trash-" .. user_id() }) do
 				if not seen[base] then
@@ -946,17 +959,19 @@ local function trash_paths(paths)
 	-- info is gone) goes to name.2, name.3, ...
 	for _, p in ipairs(existing) do
 		if path_exists(p) then
-			local top = mount_top(p)
-			if not top or user_id() == "" then
+			local tops = mount_tops(p)
+			if #tops == 0 or user_id() == "" then
 				return false, err
 			end
-			local dir = (top == "/" and "" or top) .. "/.Trash-" .. user_id()
 			local encoded = p:gsub("[^%w/_.~-]", function(c)
 				return ("%%%02X"):format(c:byte())
 			end)
-			local moved, move_err = run_cmd("sh", {
-				"-c",
-				[[mkdir -p "$1/files" "$1/info" && chmod 700 "$1" || exit 1
+			local moved, move_err
+			for _, top in ipairs(tops) do
+				local dir = (top == "/" and "" or top) .. "/.Trash-" .. user_id()
+				moved, move_err = run_cmd("sh", {
+					"-c",
+					[[mkdir -p "$1/files" "$1/info" && chmod 700 "$1" || exit 1
 base=${2##*/}; name=$base; n=1
 f=$1/files/$name
 set -C
@@ -965,11 +980,15 @@ until [ ! -e "$f" ] && [ ! -L "$f" ] && { printf '[Trash Info]\nPath=%s\nDeletio
 	[ "$n" -lt 1000 ] || exit 1
 done
 mv -n -T -- "$2" "$f" && [ ! -e "$2" ] && [ ! -L "$2" ] || { rm -f -- "$1/info/$name.trashinfo"; exit 1; }]],
-				"sh",
-				dir,
-				p,
-				encoded,
-			})
+					"sh",
+					dir,
+					p,
+					encoded,
+				})
+				if moved then
+					break
+				end
+			end
 			if not moved then
 				return false, move_err
 			end
