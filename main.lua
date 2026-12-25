@@ -162,12 +162,18 @@ local function changed_since(seen)
 end
 
 local function load_state(raw)
-	local data = json_decode(raw or read_state_file())
+	raw = raw or read_state_file()
+	local data = json_decode(raw)
 	if type(data) ~= "table" then
 		return {}, {}
 	end
 	local undo = type(data.undo) == "table" and data.undo or {}
 	local redo = type(data.redo) == "table" and data.redo or {}
+	-- a file cut off by a power loss or a partial copy: its last entry may end in half a path, and u would trash
+	-- whatever that names
+	if not raw:find("%]%s*}%s*$") then
+		table.remove(#undo > 0 and undo or redo)
+	end
 	-- older versions saved a trash-undo without its paths: which files it restored is unknown, so drop it
 	for _, stack in ipairs({ undo, redo }) do
 		for i = #stack, 1, -1 do
@@ -223,7 +229,8 @@ end
 local function notify(level, msg)
 	ya.notify({
 		title = "History",
-		content = msg,
+		-- yazi shows nothing at all for text that isn't valid UTF-8, which a file name may not be
+		content = utf8.len(msg) and msg or msg:gsub("[\x80-\xff]", "?"),
 		timeout = 3,
 		level = level,
 	})
@@ -298,27 +305,30 @@ end)
 -- The newest entry of a stack ("_undo_stack" or "_redo_stack") as JSON text, or nil. It stays in the
 -- history until `finish`, so a quit or crash halfway leaves it there and the next press does the rest.
 -- try_at: the time of the first try, saved now so that retry knows how old the copies already trashed are.
+-- The second result is the message that kept this same entry on the last press in this window, or nil.
 local start = ya.sync(function(state, name, now)
 	ensure_state(state)
 	if #state[name] == 0 then
 		return nil -- nothing to save
 	end
-	return change(state, function()
+	local text = change(state, function()
 		local entry = state[name][#state[name]]
 		if entry then
 			entry.try_at = entry.try_at or now
 			return json_encode(entry)
 		end
 	end)
+	return text, text == state._kept and state._why or nil
 end)
 
 -- End the work on the entry `start` gave as `text`: it moves to the stack `to`, is updated in place when
 -- `to` is its own stack (a retry), or is dropped without one. Found by its text, not taken from the top:
--- a new action may have been recorded meanwhile.
-local finish = ya.sync(function(state, name, text, to, entry)
+-- a new action may have been recorded meanwhile. why: the message that keeps it, for `start`.
+local finish = ya.sync(function(state, name, text, to, entry, why)
 	if to and to ~= name then
 		entry.try_at, entry.half = nil, nil
 	end
+	state._kept, state._why = to == name and json_encode(entry) or nil, why
 	change(state, function()
 		local stack = state[name]
 		for i = #stack, 1, -1 do
@@ -431,10 +441,12 @@ drop() {
 -- Between two drives mv copies, and a full drive leaves a cut-off file under the real name: copy to a temp
 -- name beside the target instead, and delete the source only once that copy has the real name.
 -- A temp name still there after mv -n means a file appeared at the target: the source stays, which move_path reports
+-- -w: a source that can't be deleted would leave both, and the second copy would be in the way of every later try
 local MOVE = SAME_MOUNT .. COPY .. [[from=$1; to=$2
 if same_mount "${from%/*}/" "${to%/*}/"; then
 	exec mv -n -T -- "$from" "$to"
 fi
+[ -w "${from%/*}/" ] || { printf "Can't move out of a read-only folder: %s/" "${from%/*}" >&2; exit 1; }
 tmp=$(mktemp -u -- "${to%/*}/.ahcopy.XXXXXX") || exit 1
 copy -T -- "$from" "$tmp" || { drop "$tmp"; exit 1; }
 mv -n -T -- "$tmp" "$to"
@@ -718,6 +730,12 @@ end
 local function is_gone(msg)
 	msg = tostring(msg)
 	return msg == GONE or msg:find("^Source missing: ") ~= nil or msg:find("^No matching trashed item") ~= nil or msg:find("^Not undone: ") ~= nil
+end
+
+-- an error that lasts until the user makes room (or makes the folder writable)
+local function is_blocked(msg)
+	msg = tostring(msg)
+	return msg:find("^Target already exists: ") ~= nil or msg:find("^Can't move out of a read%-only folder: ") ~= nil
 end
 
 local function decode_trash_path(path)
@@ -1226,7 +1244,8 @@ local M = {}
 function M:setup()
 	ps.sub("rename", function(body)
 		local from, to = path_of(body.from), path_of(body.to)
-		if from and to then
+		-- r and Enter with the name unchanged is reported too: recorded, it would empty the redo stack for nothing
+		if from and to and from ~= to then
 			push_undo(self, {
 				kind = "rename",
 				items = { { from = from, to = to } },
@@ -1386,11 +1405,29 @@ local function restored_paths(stdout)
 	return paths
 end
 
+-- End the undo or redo of the entry `start` gave: once done it goes to the stack `other`, and when no retry can help
+-- it is dropped. Else it stays for the next press. A blocked one is dropped by that press if the same thing is still in
+-- the way (last: the last press's message; another file there gets its own warning): room made in yazi is a new entry
+-- on top of it, which u undoes first, so it could block the older ones for good.
+local function settle(name, other, text, last, entry, ok, msg)
+	local blocked = not ok and is_blocked(msg)
+	if ok then
+		finish(name, text, other, entry)
+		notify("info", msg)
+	elseif is_gone(msg) or (blocked and msg == last) then
+		finish(name, text)
+		notify("warn", msg .. " (dropped from history)")
+	else
+		finish(name, text, name, entry, msg)
+		notify("error", msg .. (blocked and " (press again to drop it from history)" or ""))
+	end
+end
+
 function M:undo()
 	-- yazi reports a trash or paste up to 0.5 s after it is done: undoing at once would take the entry before it
 	-- shortcut: a trash or copy still running after this is not waited for, so u undoes the entry before it
 	ya.sleep(0.7)
-	local text = start("_undo_stack", now_stamp())
+	local text, last = start("_undo_stack", now_stamp())
 	if not text then
 		if undid_new_files() then
 			return notify("warn", "Nothing to undo")
@@ -1422,20 +1459,11 @@ function M:undo()
 		finish("_undo_stack", text, "_undo_stack", entry)
 		text = json_encode(entry)
 	end)
-	if ok then
-		finish("_undo_stack", text, "_redo_stack", entry)
-		notify("info", msg)
-	elseif is_gone(msg) then
-		finish("_undo_stack", text)
-		notify("warn", msg .. " (dropped from history)")
-	else
-		finish("_undo_stack", text, "_undo_stack", entry)
-		notify("error", msg)
-	end
+	settle("_undo_stack", "_redo_stack", text, last, entry, ok, msg)
 end
 
 function M:redo()
-	local text = start("_redo_stack", now_stamp())
+	local text, last = start("_redo_stack", now_stamp())
 	if not text then
 		-- no fallback to trash-redo: its batches can be days old (an undo that used trash-undo put
 		-- the paths it restored on the stack)
@@ -1448,16 +1476,7 @@ function M:redo()
 		finish("_redo_stack", text, "_redo_stack", entry)
 		text = json_encode(entry)
 	end)
-	if ok then
-		finish("_redo_stack", text, "_undo_stack", entry)
-		notify("info", msg)
-	elseif is_gone(msg) then
-		finish("_redo_stack", text)
-		notify("warn", msg .. " (dropped from history)")
-	else
-		finish("_redo_stack", text, "_redo_stack", entry)
-		notify("error", msg)
-	end
+	settle("_redo_stack", "_undo_stack", text, last, entry, ok, msg)
 end
 
 function M:entry(job)

@@ -1143,11 +1143,24 @@ ok, moved = H.apply_moves({ { from = work .. "/disk/e/1", to = work .. "/usb/e/1
 check(true, not ok and moved:find("Permission denied", 1, true) ~= nil, "between drives, group copy fails: says why")
 check("1\n", io.popen("ls -A " .. work .. "/usb/e"):read("*a"), "between drives, group copy fails: the good one moved, nothing else left")
 check("2\n", io.popen("ls -A " .. work .. "/disk/e"):read("*a"), "between drives, group copy fails: the bad one stays")
--- sources that can't be deleted (a drive gone read-only): only the first is copied, not the whole group
+-- sources that can't be deleted (a drive gone read-only), alone and as a group: nothing is copied, as a second copy
+-- would be in the way of every later u
 os.execute("mkdir -p " .. work .. "/disk/w " .. work .. "/usb/w && cd " .. work .. "/disk/w && echo 1 >1 && echo 2 >2 && chmod 555 .")
-ok = H.apply_moves({ { from = work .. "/disk/w/1", to = work .. "/usb/w/1" }, { from = work .. "/disk/w/2", to = work .. "/usb/w/2" } }, "from", "to")
-check(false, ok, "between drives, read-only source: fails")
-check("1\n", io.popen("ls -A " .. work .. "/usb/w"):read("*a"), "between drives, read-only source: stops at the first")
+local stuck = { { from = work .. "/disk/w/1", to = work .. "/usb/w/1" }, { from = work .. "/disk/w/2", to = work .. "/usb/w/2" } }
+for _, items in ipairs({ { stuck[1] }, stuck }) do
+  ok, moved = H.apply_moves(items, "from", "to")
+  check("Can't move out of a read-only folder: " .. work .. "/disk/w/", moved, "between drives, read-only source: says why, files: " .. #items)
+  check("", io.popen("ls -A " .. work .. "/usb/w"):read("*a"), "between drives, read-only source: no second copy, files: " .. #items)
+end
+-- ...and u drops such an entry on a second press, so the older one is next
+writef(work .. "/usb/new", "R")
+fresh_state({ { kind = "rename", items = { { from = work .. "/usb/old", to = work .. "/usb/new" } } },
+  { kind = "move", items = { { from = work .. "/usb/w/1", to = work .. "/disk/w/1" } } } })
+for _ = 1, 3 do M:undo() end
+check("Can't move out of a read-only folder: " .. work .. "/disk/w/ (press again to drop it from history)", notes[1], "read-only source: u says so")
+check("Can't move out of a read-only folder: " .. work .. "/disk/w/ (dropped from history)", notes[2], "read-only source: a second u drops it")
+check("R", readf(work .. "/usb/old"), "read-only source: the older entry is next")
+os.remove(work .. "/usb/old")
 os.execute("chmod -R u+w " .. work .. "/usb " .. work .. "/disk && cd " .. work .. "/usb && rm -r g e w ../disk/g ../disk/e ../disk/w")
 os.remove(work .. "/drives")
 -- two bind mounts of one drive that fills up: the same, alone and as a group
@@ -1365,6 +1378,84 @@ subs.move({ items = { { from = Url(cut .. "alias/kept"), to = Url(cut .. "a/kept
 M:undo()
 check("a/kept", readf(cut .. "a/kept"), "cut and paste onto itself: the file stays")
 check(0, #H.load_state(), "cut and paste onto itself: dropped, so it doesn't block older entries")
+
+-- 29) something in the way of an undo or redo: it says so, moves nothing and keeps the entry for when there is room.
+-- A second press in a row drops it, or it would block the older entries for good: room made in yazi (here with a
+-- rename) is an entry on top of it, which u undoes first
+local way = work .. "/way/"
+os.execute("mkdir -p " .. way)
+trashed("way-f", way .. "f", "2026-12-08T10:00:00", "MINE")
+local in_way = "Target already exists: " .. way .. "f"
+for _, side in ipairs({ { M.undo, "undo", "new", "old" }, { M.redo, "redo", "old", "new" } }) do
+  local press, what = side[1], side[2]
+  writef(way .. "f", "IN THE WAY")
+  writef(way .. side[3], "R")
+  local older = { kind = "rename", items = { { from = way .. "old", to = way .. "new" } } }
+  -- undone, a trash brings the file back; redone, a create does
+  local blocked = { kind = what == "undo" and "trash" or "create", paths = { way .. "f" }, at = "2026-12-08T10:00:00" }
+  fresh_state(what == "undo" and { older, blocked } or {}, what == "redo" and { older, blocked } or {})
+  local function left() return #select(what == "undo" and 1 or 2, H.load_state()) end
+  press(M)
+  check(in_way .. " (press again to drop it from history)", notes[#notes], "in the way, " .. what .. ": says so")
+  check(2, left(), "in the way, " .. what .. ": the entry is kept")
+  if what == "undo" then -- a redo stack would be emptied by the new action
+    M.setup(_G.plugin_state)
+    os.rename(way .. "f", way .. "f2")
+    subs.rename({ from = Url(way .. "f"), to = Url(way .. "f2") })
+    M:undo()
+    check("IN THE WAY", readf(way .. "f"), "in the way, undo: the rename made since is undone first")
+    M:undo()
+    check(2, left(), "in the way, undo: not dropped after an undo of something else")
+  end
+  press(M)
+  check(in_way .. " (dropped from history)", notes[#notes], "in the way, " .. what .. ": a second press in a row drops it")
+  check("IN THE WAY", readf(way .. "f"), "in the way, " .. what .. ": the file there is untouched")
+  check("MINE", readf(work .. "/xdg-data/Trash/files/way-f"), "in the way, " .. what .. ": the trashed one is still in the trash")
+  press(M)
+  check("R", readf(way .. side[4]), "in the way, " .. what .. ": the older entry is next")
+end
+-- ...but only if the same file is still in the way: room made for the one it named must not cost the undo of them all
+-- because of another one, which no message named yet
+for _, n in ipairs({ "x", "y" }) do
+  trashed("way-" .. n, way .. n, "2026-12-08T10:00:00", "MINE")
+  writef(way .. n, "IN THE WAY")
+end
+fresh_state({ { kind = "trash", paths = { way .. "x", way .. "y" }, at = "2026-12-08T10:00:00" } })
+for i = 1, 2 do
+  M:undo()
+  local named = notes[i]:match("^Target already exists: (.*) %(press again to drop it from history%)$")
+  check(true, named ~= nil, "two files in the way: a warning for each, press " .. i)
+  os.remove(named or "")
+end
+M:undo()
+check("MINE MINE", tostring(readf(way .. "x")) .. " " .. tostring(readf(way .. "y")), "two files in the way: room made for both, both come back")
+
+-- 30) r and Enter with the name unchanged: yazi reports that as a rename too. Recorded, it would empty the redo stack
+fresh_state({}, { made })
+M.setup(_G.plugin_state)
+subs.rename({ from = Url(way .. "f"), to = Url(way .. "f") })
+local none, still = H.load_state()
+check("0 1", #none .. " " .. #still, "rename to the same name: not recorded, U still works")
+
+-- 31) yazi shows no message at all if it isn't valid UTF-8, as with some file names: u would seem to do nothing
+for name, shown in pairs({ ["h\255\254i"] = "h??i", ["\195\169"] = "\195\169" }) do
+  writef(way .. name, "NEW")
+  trashed("odd", way .. name, "2026-12-08T10:00:00", "OLD")
+  fresh_state({ { kind = "trash", paths = { way .. name }, at = "2026-12-08T10:00:00" } })
+  M:undo()
+  check("Target already exists: " .. way .. shown .. " (press again to drop it from history)", notes[1], "message about " .. shown)
+end
+
+-- 32) a history file cut off inside a path (a power loss, a partial copy): u must not trash the folder that half a path
+-- names; the older entries still work
+os.execute("mkdir -p " .. way .. "docs")
+writef(way .. "new", "R")
+os.remove(way .. "old")
+fresh_state({ { kind = "rename", items = { { from = way .. "old", to = way .. "new" } } }, { kind = "create", paths = { way .. "docs/f" } } })
+writef(H.state_file(), (readf(H.state_file()):gsub("/f\"%]}%]}$", "")))
+M:undo()
+check(true, exists(way .. "docs"), "cut-off history: the folder half a path names stays")
+check("R", readf(way .. "old"), "cut-off history: the older entry is undone")
 
 os.execute("rm -rf " .. work)
 if fails == 0 then print("ok: yazi action-history") else os.exit(1) end
