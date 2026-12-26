@@ -28,7 +28,7 @@ local real_findmnt = io.popen("command -v findmnt"):read("*l")
 for name, body in pairs({
   cp = '[ -e ' .. work .. '/full ] || { ' .. io.popen("command -v cp"):read("*l") .. ' "$@" || exit; [ ! -e ' .. work .. '/noacl ] || '
     .. '{ echo "cp: preserving permissions for \'x\': Operation not supported" >&2; exit 1; }; exit 0; }\n'
-    .. 'for to; do from=$last; last=$to; done; [ ! -d "$to" ] || to=$to/${from##*/}; head -c 2 "$from" >"$to"; echo "cp: No space left on device" >&2; exit 1',
+    .. 'for to; do from=$last; last=$to; done; [ ! -d "$to" ] || to=$to/${from##*/}; head -c 2 "$from" >"$to" 2>/dev/null; echo "cp: No space left on device" >&2; exit 1',
   stat = '[ -e ' .. work .. '/drives ] || exec ' .. real_stat .. ' "$@"\nfor dir; do echo "$dir"; done',
   findmnt = '[ -e ' .. work .. '/binds ] || exec ' .. real_findmnt .. ' "$@"\nfor dir; do :; done; echo "$dir"',
 }) do
@@ -46,7 +46,7 @@ os.getenv = function(k)
   if k == "XDG_DATA_HOME" then return work .. "/xdg-data" end
   return real_getenv(k)
 end
-local calls, notes = {}, {}
+local calls, notes, emitted = {}, {}, {}
 local gio_refuses = false
 local restored_file = work .. "/restored file" -- what the fake trash-undo says it restored
 local fake = { ["trash-undo"] = "restored: " .. restored_file .. "\n", ["trash-redo"] = "" }
@@ -54,7 +54,9 @@ local fake = { ["trash-undo"] = "restored: " .. restored_file .. "\n", ["trash-r
 local subs = {}
 _G.ps = { sub = function(kind, fn) subs[kind] = fn end }
 _G.Url = function(p)
-  return { path = p, spec = { is_regular = true, is_search = false }, join = function(_, c) return _G.Url(p .. "/" .. c) end }
+  local trail, key = p:match("^(.*)/([^/]+)$")
+  return setmetatable({ path = p, trail = trail, key = key, spec = { is_regular = true, is_search = false },
+    join = function(_, c) return _G.Url(p .. "/" .. c) end }, { __tostring = function() return p end })
 end
 _G.cx = { active = { current = { cwd = _G.Url(work) } } }
 _G.clock = 0 -- ya.time(), moved by hand
@@ -62,14 +64,17 @@ _G.ya = {
   -- one plugin state shared by every synced function, as in yazi
   sync = function(fn) return function(...) return fn(_G.plugin_state, ...) end end,
   notify = function(n) table.insert(notes, n.content) end,
+  emit = function(action, args) table.insert(emitted, { action, args }) end,
   input = function() return nil, 0 end,
   sleep = function() end,
   time = function() return _G.clock end,
 }
+-- real shell quoting: %q would let the shell expand $ and ` in arguments (like a script for sh -c)
+local function sq(v) return "'" .. tostring(v):gsub("'", "'\\''") .. "'" end
 local function exists(p)
   local f = io.open(p, "r")
   if f then f:close() return true end
-  local ok = os.execute("test -e " .. string.format('%q', p))
+  local ok = os.execute("test -e " .. sq(p) .. " || test -L " .. sq(p)) -- like fs.cha: a link to a file that is gone exists
   return ok == true or ok == 0
 end
 _G.fs = {
@@ -83,7 +88,7 @@ _G.fs = {
   end,
   create = function(_, url)
     local p = tostring(url.path or url)
-    os.execute("mkdir -p " .. string.format('%q', p))
+    os.execute("mkdir -p " .. string.format('%q', p) .. " 2>/dev/null")
     return true
   end,
   write = function(url, data)
@@ -116,15 +121,21 @@ _G.Command = function(prog)
       end
       local data = work .. "/xdg-data/Trash"
       os.execute("mkdir -p " .. data .. "/info " .. data .. "/files")
+      local refused = "" -- as gio: a file it can't move is reported, the others still go
       for i = 3, #self._args do
         local p = self._args[i]
         local name = p:match("[^/]+$") .. "." .. tostring(math.random(1e9))
-        os.execute("mv " .. string.format("%q", p) .. " " .. string.format("%q", data .. "/files/" .. name))
-        local f = io.open(data .. "/info/" .. name .. ".trashinfo", "w")
-        f:write("[Trash Info]\nPath=" .. p .. "\nDeletionDate=" .. os.date("%Y-%m-%dT%H:%M:%S") .. "\n")
-        f:close()
+        local ok = os.execute("mv " .. string.format("%q", p) .. " " .. string.format("%q", data .. "/files/" .. name) .. " 2>/dev/null")
+        if ok == true or ok == 0 then
+          local f = io.open(data .. "/info/" .. name .. ".trashinfo", "w")
+          local encoded = p:gsub("[^%w/_.-]", function(c) return ("%%%02X"):format(c:byte()) end) -- as gio writes it
+          f:write("[Trash Info]\nPath=" .. encoded .. "\nDeletionDate=" .. os.date("%Y-%m-%dT%H:%M:%S") .. "\n")
+          f:close()
+        else
+          refused = refused .. "gio: Unable to trash file " .. p .. "\n"
+        end
       end
-      return { status = { success = true, code = 0 }, stdout = "", stderr = "" }
+      return { status = { success = refused == "", code = refused == "" and 0 or 1 }, stdout = "", stderr = refused }
     end
     if fake[self._prog] then
       table.insert(calls, self._prog)
@@ -132,8 +143,6 @@ _G.Command = function(prog)
       local r = type(fake[self._prog]) == "table" and fake[self._prog] or { stdout = fake[self._prog], code = 0 }
       return { status = { success = r.code == 0, code = r.code }, stdout = r.stdout or "", stderr = r.stderr or "" }
     end
-    -- real shell quoting: %q would let the shell expand $ and ` in arguments (like a script for sh -c)
-    local function sq(v) return "'" .. tostring(v):gsub("'", "'\\''") .. "'" end
     local cmd = "PATH=" .. sq(work .. "/bin") .. ':"$PATH" ' .. sq(self._prog)
     for _,a in ipairs(self._args) do cmd = cmd .. ' ' .. sq(a) end
     local f = io.popen(cmd .. ' 2>&1; echo "::__EXIT::$?::"', 'r')
@@ -297,7 +306,12 @@ check("", table.concat(calls, " "), "no fallback to trash-redo for a specific en
 local function fresh_state(undo, redo)
   H.save_state(undo, redo or {})
   _G.plugin_state = {}
-  calls, notes = {}, {}
+  calls, notes, emitted = {}, {}, {}
+end
+-- where the last action put the cursor. raw: without it yazi would expand a name like $HOME or ~
+local function shown()
+  local e = emitted[#emitted] or { "", {} }
+  return e[1] .. " " .. tostring(e[2][1]) .. (e[2].raw == true and " raw" or "")
 end
 os.execute("rm -rf " .. work .. "/del && mkdir -p " .. work .. "/del")
 writef(work .. "/del/new", "R")
@@ -611,17 +625,19 @@ check(before, readf(hist), "short write: history file untouched")
 
 -- 13) `a` with "new/sub/f.txt" makes the folders too: undo trashes them all, redo brings them back
 os.execute("rm -rf " .. work .. "/nest && mkdir -p " .. work .. "/nest")
-local real_url, real_input, real_cwd = _G.Url, ya.input, cx.active.current.cwd
-_G.Url = function(p)
-  local u = real_url(p)
-  u.join = function(_, child) return _G.Url(p .. "/" .. child) end
-  return setmetatable(u, { __tostring = function() return p end })
-end
+local real_input, real_cwd = ya.input, cx.active.current.cwd
 ya.input = function() return "new/sub/f.txt", 1 end
 cx.active.current.cwd = _G.Url(work .. "/nest")
 fresh_state({}, {})
+fs.file = function(url) return "file " .. tostring(url) end
+fs.op = function(kind, t) return kind .. " " .. t.url .. " " .. next(t.files) .. "=" .. select(2, next(t.files)) end
 M:create()
+fs.file, fs.op = nil, nil -- from here on as in an older yazi, where reveal has to do
 check(true, exists(work .. "/nest/new/sub/f.txt"), "nested create: file made")
+local listed = emitted[1] or { "", {} }
+check("update_files upsert " .. work .. "/nest/new/sub f.txt=file " .. work .. "/nest/new/sub/f.txt", listed[1] .. " " .. tostring(listed[2].op),
+  "nested create: listed first, or yazi shows it at the end of the list until it notices it")
+check("reveal " .. work .. "/nest/new/sub/f.txt raw", shown(), "nested create: the cursor goes to the new file, as with yazi's own")
 M:undo()
 check(false, exists(work .. "/nest/new"), "nested create: undo trashes the folders it made")
 M:redo()
@@ -635,10 +651,12 @@ check(work .. "/nest/dd", (H.load_state()[1] or { paths = {} }).paths[1], "doubl
 local real_write = fs.write
 fs.write = function() return false, "denied" end
 ya.input = function() return "fail/sub/f.txt", 1 end
+fresh_state({}, {})
 M:create()
 fs.write = real_write
 check(false, exists(work .. "/nest/fail"), "failed create: no empty folders left")
-_G.Url, ya.input, cx.active.current.cwd = real_url, real_input, real_cwd
+check(0, #emitted, "failed create: the cursor stays")
+ya.input, cx.active.current.cwd = real_input, real_cwd
 
 -- 14) an entry whose files are gone (created file deleted since) is dropped, not put back on top,
 -- where it would fail on every `u` and block the older entries for good
@@ -1149,7 +1167,7 @@ os.execute("mkdir -p " .. work .. "/disk/w " .. work .. "/usb/w && cd " .. work 
 local stuck = { { from = work .. "/disk/w/1", to = work .. "/usb/w/1" }, { from = work .. "/disk/w/2", to = work .. "/usb/w/2" } }
 for _, items in ipairs({ { stuck[1] }, stuck }) do
   ok, moved = H.apply_moves(items, "from", "to")
-  check("Can't move out of a read-only folder: " .. work .. "/disk/w/", moved, "between drives, read-only source: says why, files: " .. #items)
+  check("Can't write to folder: " .. work .. "/disk/w/", moved, "between drives, read-only source: says why, files: " .. #items)
   check("", io.popen("ls -A " .. work .. "/usb/w"):read("*a"), "between drives, read-only source: no second copy, files: " .. #items)
 end
 -- ...and u drops such an entry on a second press, so the older one is next
@@ -1157,8 +1175,8 @@ writef(work .. "/usb/new", "R")
 fresh_state({ { kind = "rename", items = { { from = work .. "/usb/old", to = work .. "/usb/new" } } },
   { kind = "move", items = { { from = work .. "/usb/w/1", to = work .. "/disk/w/1" } } } })
 for _ = 1, 3 do M:undo() end
-check("Can't move out of a read-only folder: " .. work .. "/disk/w/ (press again to drop it from history)", notes[1], "read-only source: u says so")
-check("Can't move out of a read-only folder: " .. work .. "/disk/w/ (dropped from history)", notes[2], "read-only source: a second u drops it")
+check("Can't write to folder: " .. work .. "/disk/w/ (press again to drop it from history)", notes[1], "read-only source: u says so")
+check("Can't write to folder: " .. work .. "/disk/w/ (dropped from history)", notes[2], "read-only source: a second u drops it")
 check("R", readf(work .. "/usb/old"), "read-only source: the older entry is next")
 os.remove(work .. "/usb/old")
 os.execute("chmod -R u+w " .. work .. "/usb " .. work .. "/disk && cd " .. work .. "/usb && rm -r g e w ../disk/g ../disk/e ../disk/w")
@@ -1189,7 +1207,7 @@ end
 -- a folder that appears at "late" after the checks: nothing goes into it, and the undo says so
 os.execute("mkdir -p " .. work .. "/many/from/late")
 fs.cha = function(url) if tostring(url.path or url) == group[3].from then return nil end return real_cha(url) end
-check(1, setsids(function() ok, moved = H.undo_entry({ kind = "move", items = group }) end), "grouped move: one mv")
+check(2, setsids(function() ok, moved = H.undo_entry({ kind = "move", items = group }) end), "grouped move: one mv, and one for the file in the way")
 fs.cha = real_cha
 check("Target already exists: " .. group[3].from, moved, "grouped move, target appeared: says which")
 check("late", readf(group[3].to), "grouped move, target appeared: source kept")
@@ -1209,7 +1227,7 @@ end
 -- a folder that appears at "oldlate" after the checks: nothing goes into it, and the undo says so
 os.execute("mkdir -p " .. names[3].from)
 fs.cha = function(url) if tostring(url.path or url) == names[3].from then return nil end return real_cha(url) end
-check(1, setsids(function() ok, moved = H.undo_entry({ kind = "rename", items = names }) end), "bulk rename undo: one command")
+check(2, setsids(function() ok, moved = H.undo_entry({ kind = "rename", items = names }) end), "bulk rename undo: one command, and one for the file in the way")
 fs.cha = real_cha
 check(false, ok, "bulk rename undo, target appeared: fails")
 check("late", readf(names[3].to), "bulk rename undo, target appeared: source kept")
@@ -1456,6 +1474,207 @@ writef(H.state_file(), (readf(H.state_file()):gsub("/f\"%]}%]}$", "")))
 M:undo()
 check(true, exists(way .. "docs"), "cut-off history: the folder half a path names stays")
 check("R", readf(way .. "old"), "cut-off history: the older entry is undone")
+
+-- 33) a folder that turned read-only since the action: u names it and moves nothing, a second press in a row drops the
+-- entry, or it would block the older ones for good, and u works once the folder can be written to again
+local lock = work .. "/lock/"
+local function lock_item(from, to) return { from = lock .. from, to = lock .. to } end
+fake.stat, fake.findmnt = drive, drive -- as in 12
+for name, c in pairs({
+  ["create"] = { "in", { kind = "create", paths = { lock .. "in/f" } } },
+  ["created folder, itself read-only"] = { "in", { kind = "create", paths = { lock .. "in" } } },
+  ["move, its new folder"] = { "in", { kind = "move", items = { lock_item("out/f", "in/f") } } },
+  ["move, its old folder"] = { "out", { kind = "move", items = { lock_item("out/f", "in/f") } } },
+  ["move of two"] = { "in", { kind = "move", items = { lock_item("out/f", "in/f"), lock_item("out/g", "in/g") } } },
+  ["move, a folder on the way back gone too"] = { "out", { kind = "move", items = { lock_item("out/sub/f", "in/f") } } },
+  ["moved folder, itself read-only"] = { "in", { kind = "move", items = { lock_item("out/in", "in") } } },
+  ["rename"] = { "in", { kind = "rename", items = { lock_item("in/e", "in/f") } } },
+  ["bulk rename"] = { "in", { kind = "rename", items = { lock_item("in/d", "in/f"), lock_item("in/e", "in/g") } } },
+  ["swap between two folders"] = { "in", { kind = "rename", items = { lock_item("out/s", "in/f"), lock_item("in/f", "out/s") } } },
+  ["trash"] = { "in", { kind = "trash", paths = { lock .. "in/t" }, at = "2026-12-08T10:00:00" } },
+}) do
+  os.execute("mkdir -p " .. lock .. "in " .. lock .. "out")
+  writef(lock .. "in/f", "F")
+  writef(lock .. "in/g", "G")
+  writef(lock .. "out/s", "S")
+  writef(lock .. "new", "R")
+  trashed("lock-t", lock .. "in/t", "2026-12-08T10:00:00", "T")
+  fresh_state({ { kind = "rename", items = { lock_item("old", "new") } }, c[2] })
+  local says = "Can't write to folder: " .. lock .. c[1] .. "/"
+  local function tree() return io.popen("find " .. lock .. " " .. drive .. " " .. work .. "/xdg-data -type f | sort"):read("*a") end
+  local before = tree()
+  os.execute("chmod 555 " .. lock .. c[1])
+  M:undo()
+  check(says .. " (press again to drop it from history)", notes[1], "read-only, " .. name .. ": says which folder")
+  check(before, tree(), "read-only, " .. name .. ": nothing moved")
+  M:undo()
+  check(says .. " (dropped from history)", notes[2], "read-only, " .. name .. ": a second u drops it")
+  M:undo()
+  check("R", readf(lock .. "old"), "read-only, " .. name .. ": the older entry is next")
+  fresh_state({ c[2] })
+  M:undo()
+  os.execute("chmod 755 " .. lock .. c[1])
+  M:undo()
+  check("0 1", #H.load_state() .. " " .. #select(2, H.load_state()), "read-only, " .. name .. ": undone once it can be written to")
+  os.execute("rm -rf " .. lock)
+end
+-- the same for U: a create whose folder turned read-only while it was undone
+os.execute("mkdir -p " .. lock .. "in")
+trashed("lock-t", lock .. "in/t", "2026-12-08T10:00:00", "T")
+writef(lock .. "old", "R")
+fresh_state({}, { { kind = "rename", items = { lock_item("old", "new") } }, { kind = "create", paths = { lock .. "in/t" } } })
+os.execute("chmod 555 " .. lock .. "in")
+for _ = 1, 3 do M:redo() end
+os.execute("chmod 755 " .. lock .. "in")
+check("Can't write to folder: " .. lock .. "in/ (dropped from history)", notes[2], "read-only, redo: a second U drops it")
+check("R", readf(lock .. "new"), "read-only, redo: the older entry is next")
+fake.stat, fake.findmnt = nil, nil
+
+-- 34) links: yazi reports none of its own, so the plugin makes them. One u trashes the links of one key press, not what
+-- they point to
+local links = work .. "/links/"
+local function sh(cmd) return (io.popen(cmd):read("*a")) end
+local function yank(cut, ...)
+  local list = {}
+  for i, p in ipairs({ ... }) do list[i] = i % 2 == 0 and Url(p) or { url = Url(p) } end -- a File since yazi 26.8.15, a Url before
+  cx.yanked = setmetatable(list, { __index = { is_cut = cut } })
+end
+-- name in src = the name its link gets: "taken" ones as yazi numbers them
+local named = { ["f.txt"] = "f_2.txt", [".hid"] = ".hid", ["dir.d"] = "dir_1.d", ["a\nb'\"$x"] = "a\nb'\"$x", ["-rf"] = "-rf", ["caf\xe9.x"] = "caf\xe9.x" }
+real_cwd = cx.active.current.cwd
+for what, args in pairs({ full = { action = "link" }, relative = { action = "link", relative = true }, hard = { action = "hardlink" } }) do
+  os.execute("mkdir -p " .. links .. "src/dir.d/sub " .. links .. "deep/real/dir.d && ln -s deep/real " .. links .. "here")
+  writef(links .. "src/dir.d/sub/g", "G")
+  local sources = {}
+  for name in pairs(named) do
+    sources[#sources + 1] = links .. "src/" .. name
+    if name ~= "dir.d" then writef(links .. "src/" .. name, "F") end
+  end
+  writef(links .. "here/f.txt", "MINE")
+  writef(links .. "here/f_1.txt", "MINE")
+  local before = sh("cd " .. links .. " && find . -type f -printf '%p %i\\n' | sort")
+  cx.active.current.cwd = Url(links .. "here") -- reached through a link: a relative path must count from the real folder
+  yank(false, table.unpack(sources))
+  fresh_state({})
+  M:entry({ args = args })
+  for name, new in pairs(named) do
+    local from, to = links .. "src/" .. name, links .. "here/" .. new
+    local file = name == "dir.d" and "/sub/g" or ""
+    check(sh("stat -Lc %i -- " .. sq(from .. file)), sh("stat -Lc %i -- " .. sq(to .. file)), what .. " link: the file itself, " .. name)
+    local text = what == "full" and from or what == "relative" and "../../src/" .. name or ""
+    check(text, sh("readlink -n -- " .. sq(to)), what .. " link: its path, " .. name)
+  end
+  check("Created 6 items", table.concat(notes, "|"), what .. " link: says so")
+  check("reveal " .. links .. "here/" .. named[sources[1]:match("[^/]+$")] .. " raw", shown(), what .. " link: the cursor goes to the first")
+  check(1, #H.load_state(), what .. " link: one entry")
+  local all = sh("cd " .. links .. " && find . -printf '%p %y %l\\n' | sort")
+  M:undo()
+  check(before, sh("cd " .. links .. " && find . -type f -printf '%p %i\\n' | sort"), what .. " link: u leaves every other file")
+  check("", sh("cd " .. links .. "src/../deep && find . -type l"), what .. " link: u takes all links")
+  M:redo()
+  check(all, sh("cd " .. links .. " && find . -printf '%p %y %l\\n' | sort"), what .. " link: U brings them back")
+  os.execute("rm -rf " .. links)
+end
+os.execute("mkdir -p " .. links .. "src/dir/sub " .. links .. "here")
+writef(links .. "src/dir/f", "F")
+writef(links .. "src/g", "G")
+cx.active.current.cwd = Url(links .. "here")
+-- a folder that can't be linked whole leaves nothing half made; what was linked before it is still one u away
+yank(false, links .. "src/g", links .. "src/dir")
+fresh_state({})
+writef(work .. "/full", "")
+M:entry({ args = { action = "hardlink" } })
+os.remove(work .. "/full")
+check("g\n", sh("ls " .. links .. "here"), "hard link fails halfway: the part made is removed")
+check("F", readf(links .. "src/dir/f"), "hard link fails halfway: the original stays")
+check(true, (notes[2] or ""):find("No space left", 1, true) ~= nil, "hard link fails halfway: says why")
+M:undo()
+check("", sh("ls " .. links .. "here"), "hard link fails halfway: the one made before is undone")
+-- the cursor stays in search results, which `reveal` would leave, and in a folder opened while the links were made
+yank(false, links .. "src/g")
+cx.active.current.cwd = search_url(links .. "here")
+fresh_state({})
+M:entry({ args = { action = "link" } })
+check("g 0", sh("ls " .. links .. "here"):gsub("\n", " ") .. #emitted, "link from search results: made, and they stay")
+M:undo()
+cx.active.current.cwd = Url(links .. "here")
+fs.cha = function(url)
+  cx.active.current.cwd = Url(links .. "src")
+  return real_cha(url)
+end
+fresh_state({})
+M:entry({ args = { action = "link" } })
+fs.cha = real_cha
+check("g 0", sh("ls " .. links .. "here"):gsub("\n", " ") .. #emitted, "link, another folder opened meanwhile: made, and that one stays")
+M:undo()
+cx.active.current.cwd = Url(links .. "here")
+-- as in yazi, a cut leaves nothing to link to
+yank(true, links .. "src/g")
+fresh_state({})
+M:entry({ args = { action = "link" } })
+check("0 ", #H.load_state() .. " " .. sh("ls " .. links .. "here"), "link after a cut: nothing made or recorded")
+check("No copied local files to link to", notes[1], "link after a cut: says so")
+yank(false, links .. "src/g")
+cx.active.current.cwd = remote_url(links .. "here")
+M:entry({ args = { action = "link" } })
+check("", sh("ls " .. links .. "here"), "link in a remote folder: no local link made")
+
+-- 35) `A`: yazi reports none of the files it makes, so the plugin asks for the names itself, as yazi does: an editor, then
+-- the list and a question. `script` gives those a terminal of their own
+local many = work .. "/asked/"
+local hidden, answer, screen = false, "y", nil
+_G.ui = { hide = function() hidden = true return { drop = function() hidden = false end } end }
+local real_command = Command
+_G.Command = function(prog)
+  local c = real_command(prog)
+  local real_output = c.output
+  function c:output()
+    if not tostring(self._args[2]):find("/dev/tty", 1, true) then return real_output(self) end
+    check(true, hidden, "bulk create: yazi is hidden for the editor")
+    writef(work .. "/ask", self._args[2])
+    local run = ("TMPDIR=%s sh %s/ask %s >%s/out 2>%s/err; echo $? >%s/code"):format(many, work, self._args[4], work, work, work)
+    os.execute(("printf '%s\\n' | EDITOR=%s/bin/ed script -qec '%s' /dev/null >%s/screen"):format(answer, work, run, work))
+    screen = readf(work .. "/screen"):gsub("\r", "")
+    local code = tonumber(readf(work .. "/code"))
+    return { status = { success = code == 0, code = code }, stdout = readf(work .. "/out"), stderr = readf(work .. "/err") }
+  end
+  return c
+end
+local function bulk_create(text, editor)
+  writef(work .. "/ask.names", text)
+  writef(work .. "/bin/ed", editor or "#!/bin/sh\ncat " .. work .. "/ask.names >\"$1\"\n")
+  os.execute("chmod +x " .. work .. "/bin/ed; mkdir -p " .. many)
+  writef(many .. "taken", "MINE")
+  cx.active.current.cwd = Url(work .. "/asked")
+  fresh_state({})
+  M:entry({ args = { action = "bulk_create" } })
+end
+local function tree() return sh("cd " .. many .. " && find . -mindepth 1 -printf '%P %y|' | tr '|' '\\n' | LC_ALL=C sort | tr '\\n' '|'") end
+local names = "one.txt\nnew/a\n\nnew/sub/\ntaken\nnew/sub/b\n/\nsp ace "
+bulk_create(names)
+local made_all = "new d|new/a f|new/sub d|new/sub/b f|one.txt f|sp ace  f|taken f|"
+check(made_all, tree(), "bulk create: every name made, no temp file left")
+check("MINE", readf(many .. "taken"), "bulk create: a file already there stays")
+check("Created 5 items|Already exists: taken", table.concat(notes, "|"), "bulk create: says what it did")
+check(true, screen:find(names .. "\nContinue to create? (y/N): ", 1, true) ~= nil, "bulk create: shows the list and asks")
+check(false, hidden, "bulk create: yazi is back")
+M:undo()
+check("Undid create (trashed 3 items)", notes[3], "bulk create: one u for all, each new folder as one item")
+check("taken f|", tree(), "bulk create: u trashes what it made")
+M:redo()
+check(made_all, tree(), "bulk create: U brings it back")
+os.execute("rm -rf " .. many)
+answer = "n"
+bulk_create("one.txt")
+check("taken f| 0 ", tree() .. " " .. #H.load_state() .. " " .. table.concat(notes, "|"), "bulk create: n makes nothing")
+answer = "y"
+bulk_create("")
+check("taken f| 0 ", tree() .. " " .. #H.load_state() .. " " .. table.concat(notes, "|"), "bulk create: nor does an empty list")
+check(nil, screen:find("Continue", 1, true), "bulk create: an empty list asks nothing")
+bulk_create("one.txt", "#!/bin/sh\necho one.txt >\"$1\"; exit 1\n")
+check("taken f|", tree(), "bulk create: nor does an editor that fails")
+check("Nothing created: the editor failed", notes[1], "bulk create: a failed editor is reported")
+_G.Command, cx.active.current.cwd = real_command, real_cwd
 
 os.execute("rm -rf " .. work)
 if fails == 0 then print("ok: yazi action-history") else os.exit(1) end

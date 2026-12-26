@@ -390,8 +390,19 @@ local function paths_of(list)
 	return paths
 end
 
+-- the second result: is it a list of search results?
 local get_cwd = ya.sync(function()
-	return path_of(cx.active.current.cwd)
+	local cwd = cx.active.current.cwd
+	return path_of(cwd), (cwd.spec or cwd).is_search
+end)
+
+-- the local files yanked to copy; none after a cut, which yazi doesn't link to either
+local get_copied = ya.sync(function()
+	local paths = {}
+	for _, f in pairs(cx.yanked.is_cut and {} or cx.yanked) do
+		paths[#paths + 1] = path_of(f.url or f) -- a File since yazi 26.8.15, a Url before
+	end
+	return paths
 end)
 
 local function run_cmd(program, args)
@@ -410,6 +421,13 @@ end
 
 local function path_exists(path)
 	return fs.cha(Url(path)) ~= nil
+end
+
+-- a folder's path without symlinks, or nil
+local function real_path(dir)
+	-- -z: NUL-ended, so a folder name ending in whitespace survives run_cmd's trim
+	local ok, out = run_cmd("realpath", { "-mz", "--", dir })
+	return ok and out:match("^(/.-)\0$") or nil
 end
 
 -- Can mv rename from folder $1 to folder $2? findmnt too: between bind mounts of one drive mv copies, and `stat`
@@ -446,7 +464,7 @@ local MOVE = SAME_MOUNT .. COPY .. [[from=$1; to=$2
 if same_mount "${from%/*}/" "${to%/*}/"; then
 	exec mv -n -T -- "$from" "$to"
 fi
-[ -w "${from%/*}/" ] || { printf "Can't move out of a read-only folder: %s/" "${from%/*}" >&2; exit 1; }
+[ -w "${from%/*}/" ] || exit 1
 tmp=$(mktemp -u -- "${to%/*}/.ahcopy.XXXXXX") || exit 1
 copy -T -- "$from" "$tmp" || { drop "$tmp"; exit 1; }
 mv -n -T -- "$tmp" "$to"
@@ -471,6 +489,22 @@ done
 drop "$tmp"
 drop "$@"]]
 
+-- Can't $1 be moved to $2 (to the trash without a $2) because of a folder it can't write to? Then this fails and names it:
+-- mv's own words depend on the locale, and is_blocked must know them. For a folder that is gone the nearest one left
+-- counts. A folder that gets a new parent is written to itself (its "..")
+local READ_ONLY = [[writable() {
+	while [ ! -e "$1/" ]; do set -- "$(dirname -- "$1")"; done
+	[ -w "$1/" ] || { printf "Can't write to folder: %s/" "$1" >&2; exit 1; }
+}
+writable "${1%/*}"
+[ -z "$2" ] || writable "${2%/*}"
+[ "${1%/*}" = "${2%/*}" ] || [ -L "$1" ] || [ ! -d "$1" ] || writable "$1"]]
+
+local function read_only(from, to)
+	local ok, err = run_cmd("sh", { "-c", READ_ONLY, "sh", from, to or "" })
+	return not ok and err or nil
+end
+
 local function move_path(from, to)
 	if not path_exists(from) then
 		return false, "Source missing: " .. from
@@ -487,10 +521,12 @@ local function move_path(from, to)
 	-- setsid -f: the move outlives a yazi whose terminal closes. Killed mid-copy (another drive), it would
 	-- leave a temp copy behind. -w: wait for it and return its exit code
 	local ok, err = run_cmd("setsid", { "-f", "-w", "sh", "-c", MOVE, "sh", from, to })
-	if ok and path_exists(from) then
+	if not ok then
+		return false, read_only(from, to) or err
+	elseif path_exists(from) then
 		return false, "Target already exists: " .. to
 	end
-	return ok, err
+	return true
 end
 
 local function tmp_name(path)
@@ -531,9 +567,9 @@ local function move_all(list, moved)
 		end
 		local ok, err, shared = true, nil, true
 		if together and renamed then
-			ok, err = run_cmd("setsid", { "-f", "-w", "sh", "-c", MOVE_PAIRS, "sh", table.unpack(moves) })
+			run_cmd("setsid", { "-f", "-w", "sh", "-c", MOVE_PAIRS, "sh", table.unpack(moves) })
 		elseif together then
-			ok, err = run_cmd("setsid", { "-f", "-w", "mv", "-n", "-t", to_dir, "--", table.unpack(group) })
+			run_cmd("setsid", { "-f", "-w", "mv", "-n", "-t", to_dir, "--", table.unpack(group) })
 		elseif #group > 1 and not renamed then
 			run_cmd("setsid", { "-f", "-w", "sh", "-c", MOVE_GROUP, "sh", to_dir, table.unpack(group) })
 		else
@@ -543,9 +579,7 @@ local function move_all(list, moved)
 			local it = list[j]
 			if shared and not path_exists(it.from) then
 				moved(it)
-			elseif ok and together then
-				ok, err = false, "Target already exists: " .. it.to
-			elseif ok then
+			elseif ok then -- one the shared command left: by itself it moves, or says why it can't
 				ok, err = move_path(it.from, it.to)
 				if ok then
 					moved(it)
@@ -678,6 +712,16 @@ local function plan_moves(items, from_key, to_key)
 
 	local plan = {}
 	if has_collision then
+		-- a folder that is read-only now would stop this halfway, with files left under their temp names
+		local asked = {}
+		for _, it in ipairs(pending) do
+			local dirs = it.from:match("^.*/") .. "\0" .. it.to:match("^.*/")
+			local err = not asked[dirs] and read_only(it.from, it.to)
+			if err then
+				return nil, err
+			end
+			asked[dirs] = true
+		end
 		for _, it in ipairs(pending) do
 			if not it.phase1_done and it.from ~= it.to then
 				plan[#plan + 1] = { from = it.from, to = it.tmp, is_tmp = true }
@@ -735,7 +779,7 @@ end
 -- an error that lasts until the user makes room (or makes the folder writable)
 local function is_blocked(msg)
 	msg = tostring(msg)
-	return msg:find("^Target already exists: ") ~= nil or msg:find("^Can't move out of a read%-only folder: ") ~= nil
+	return msg:find("^Target already exists: ") ~= nil or msg:find("^Can't write to folder: ") ~= nil
 end
 
 local function decode_trash_path(path)
@@ -884,9 +928,7 @@ local function restore_paths_from_trash(paths, before)
 		local real = p
 		if dir then
 			if real_dirs[dir] == nil then
-				-- -z: NUL-ended, so a folder name ending in whitespace survives run_cmd's trim
-				local ok, out = run_cmd("realpath", { "-mz", "--", dir ~= "" and dir or "/" })
-				real_dirs[dir] = ok and out:match("^(/.-)\0$") or false
+				real_dirs[dir] = real_path(dir ~= "" and dir or "/") or false
 			end
 			if real_dirs[dir] then
 				real = (real_dirs[dir] == "/" and "" or real_dirs[dir]) .. "/" .. base
@@ -1059,7 +1101,7 @@ mv -n -T -- "$2" "$f" && [ ! -e "$2" ] && [ ! -L "$2" ] || { rm -f -- "$1/info/$
 				end
 			end
 			if not moved then
-				return false, move_err
+				return false, read_only(p) or move_err
 			end
 		end
 	end
@@ -1329,22 +1371,9 @@ function M:setup()
 	end)
 end
 
-function M:create()
-	local value, event = ya.input({
-		title = "Create (trailing / for dir):",
-		pos = { "top-center", y = 3, w = 50 },
-	})
-	if event ~= 1 or not value or value == "" then
-		return
-	end
-	value = tostring(value)
-
-	local cwd = get_cwd()
-	if not cwd then
-		-- Url(path) of a remote folder would name the same path on the local disk
-		return notify("error", "Can't create here: not a local folder")
-	end
-	cwd = Url(cwd)
+-- Create the file `value` names in folder cwd, or the folder if it ends in "/". Returns the path to record (nil if
+-- nothing was made), a message (nil for just "/"), its level and the new file's Url
+local function create_path(cwd, value)
 	local is_dir = value:sub(-1) == "/"
 	-- "a//b" would record "a/" as the folder made, which the trash lists as "a": redo couldn't find it
 	local clean = value:gsub("/+", "/"):gsub("/$", "")
@@ -1352,9 +1381,9 @@ function M:create()
 		return
 	end
 
-	local target = cwd:join(clean)
+	local target = Url(cwd):join(clean)
 	if fs.cha(target) then
-		return notify("warn", "Already exists: " .. clean)
+		return nil, "Already exists: " .. clean, "warn"
 	end
 
 	-- "new/file.txt" also makes "new": record the topmost folder made, so undo trashes it too
@@ -1381,14 +1410,161 @@ function M:create()
 			fs.remove("dir", Url(d))
 			d = d:match("^(.+)/[^/]+$")
 		end
-		return notify("error", "Create failed: " .. tostring(err))
+		return nil, "Create failed: " .. tostring(err), "error"
+	end
+	return top, "Created: " .. clean, "info", target
+end
+
+-- Put the cursor on a new file, as yazi's own create does. It is listed first: until yazi notices the file, `reveal` alone
+-- shows it at the end of the list, where j goes on to the first file
+local function reveal(url)
+	pcall(function() -- not every yazi since 25.12.29 has `upsert`
+		ya.emit("update_files", { op = fs.op("upsert", { url = url.trail, files = { [url.key] = fs.file(url) } }) })
+	end)
+	ya.emit("reveal", { url, raw = true }) -- raw: it would expand a name like $HOME
+end
+
+function M:create()
+	local value, event = ya.input({
+		title = "Create (trailing / for dir):",
+		pos = { "top-center", y = 3, w = 50 },
+	})
+	if event ~= 1 or not value or value == "" then
+		return
 	end
 
-	push_undo_sync({
-		kind = "create",
-		paths = { top },
-	})
-	notify("info", "Created: " .. clean)
+	local cwd = get_cwd()
+	if not cwd then
+		-- Url(path) of a remote folder would name the same path on the local disk
+		return notify("error", "Can't create here: not a local folder")
+	end
+	local top, msg, level, target = create_path(cwd, tostring(value))
+	if top then
+		push_undo_sync({ kind = "create", paths = { top } })
+		reveal(target)
+	end
+	if msg then
+		notify(level, msg)
+	end
+end
+
+-- Record what one key press made as one entry, and say how many; problems: messages about what it couldn't make
+local function push_made(paths, count, problems)
+	if #paths > 0 then
+		push_undo_sync({ kind = "create", paths = paths })
+		notify("info", ("Created %d item%s"):format(count, count == 1 and "" or "s"))
+	end
+	if #problems > 0 then
+		-- its first line: cp writes one for every file it can't link
+		notify("error", problems[1]:match("^[^\n]*") .. (#problems > 1 and (" (and %d more)"):format(#problems - 1) or ""))
+	end
+end
+
+-- Ask for names as yazi's own `bulk_create` does: an editor, one name per line, then the list and a question. Prints
+-- the names, NUL-ended so that run_cmd's trim can't cut the last one
+local ASK_NAMES = [[exec 3>&1 <>/dev/tty >&0
+cd -- "$1" && list=$(mktemp) || exit 1
+${EDITOR:-vi} "$list" 2>&1 || { rm -f -- "$list"; echo "the editor failed" >&2; exit 1; }
+names=$(cat -- "$list")
+rm -f -- "$list"
+[ -n "$names" ] || exit 0
+trap 'exit 0' INT
+printf '%s\nContinue to create? (y/N): ' "$names"
+read -r answer
+case $answer in [yY]*) printf '%s\0' "$names" >&3 ;; esac]]
+
+function M:bulk_create()
+	local cwd = get_cwd()
+	if not cwd then
+		return notify("error", "Can't create here: not a local folder")
+	end
+	local permit = ui.hide()
+	local ok, names = run_cmd("sh", { "-c", ASK_NAMES, "sh", cwd })
+	permit:drop()
+	if not ok then
+		return notify("error", "Nothing created: " .. names)
+	end
+
+	local paths, recorded, count, problems = {}, {}, 0, {}
+	for name in names:gmatch("[^\n\0]+") do
+		local top, msg = create_path(cwd, name)
+		if top then
+			count = count + 1
+			-- not what is in a folder made for an earlier line: the trash takes it along
+			local dir = top
+			repeat
+				dir = dir:match("^(.+)/[^/]+$")
+			until not dir or recorded[dir]
+			if not dir then
+				recorded[top] = true
+				paths[#paths + 1] = top
+			end
+		elseif msg then
+			problems[#problems + 1] = msg
+		end
+	end
+	push_made(paths, count, problems)
+end
+
+-- `path` as a symlink in folder `dir` has to name it; dir ends in "/" and has no symlinks in it
+local function relative_to(dir, path)
+	local up = ""
+	while path:sub(1, #dir) ~= dir do
+		up, dir = up .. "../", dir:match("^(.*/)[^/]+/$")
+	end
+	return up .. path:sub(#dir + 1)
+end
+
+-- A hard link to $1 at $2. A folder can't have one: it gets a new folder with a hard link to each of its files, or
+-- nothing if one of them fails (another drive)
+local HARD_LINK = COPY .. [[if [ -L "$1" ] || [ ! -d "$1" ]; then exec ln -PT -- "$1" "$2"; fi
+mkdir -- "$2" || exit 1
+copy -lT -- "$1" "$2" || { drop "$2"; exit 1; }]]
+
+-- Links to the files yanked to copy, named as yazi does (f_1.txt if f.txt is taken)
+function M:link(hard, relative)
+	local cwd = get_cwd()
+	if not cwd then
+		return notify("error", "Can't link here: not a local folder")
+	end
+	local copied = get_copied()
+	if #copied == 0 then
+		return notify("warn", "No copied local files to link to")
+	end
+	local function slash(dir)
+		return dir == "/" and dir or dir .. "/"
+	end
+	local dir = slash(cwd)
+	local real = relative and slash(real_path(cwd) or cwd)
+
+	local paths, problems = {}, {}
+	for _, from in ipairs(copied) do
+		local name = from:match("[^/]+$")
+		local stem, ext = name:match("^(.+)(%.[^.]*)$")
+		local to, n = dir .. name, 0
+		while path_exists(to) do
+			n = n + 1
+			to = ("%s%s_%d%s"):format(dir, stem or name, n, ext or "")
+		end
+		-- ln never replaces a file: a name taken just now makes it fail
+		local ok, err
+		if hard then
+			ok, err = run_cmd("sh", { "-c", HARD_LINK, "sh", from, to })
+		else
+			ok, err = run_cmd("ln", { "-sT", "--", real and relative_to(real, from) or from, to })
+		end
+		if ok then
+			paths[#paths + 1] = to
+		else
+			problems[#problems + 1] = err
+		end
+	end
+	push_made(paths, #paths, problems)
+	-- as yazi does; but not out of search results, or of a folder opened meanwhile
+	local now, searching = get_cwd()
+	if paths[1] and now == cwd and not searching then
+		reveal(Url(paths[1]))
+	end
 end
 
 -- The paths trash-undo says it restored. None if a line is anything else: a name with a line break comes in
@@ -1494,6 +1670,10 @@ function M:entry(job)
 		return
 	elseif action == "create" then
 		return self:create()
+	elseif action == "bulk_create" then
+		return self:bulk_create()
+	elseif action == "link" or action == "hardlink" then
+		return self:link(action == "hardlink", job.args.relative)
 	elseif action == "record" then
 		-- only kinds made of paths: a "rename" (made of items) would error on every u, blocking the older entries
 		local kind = job.args.kind or "create"
